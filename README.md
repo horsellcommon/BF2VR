@@ -1,6 +1,8 @@
-# BF2VR Improved 0.3.0
+# BF2VR Improved 0.3.1
 
 An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. _If you use this mod online then you risk a ban._
+
+# **_CURRENTLY UNUSABLE DUE TO RECENT UPDATE. WORKING ON A FIX._**
 
 ## Requirements and setup
 
