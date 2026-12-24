@@ -1,5 +1,6 @@
 #pragma once
 #include <Windows.h>
+#include <dxgi.h>
 #include <atomic>
 
 namespace BF2VR {
@@ -16,6 +17,19 @@ struct SquareSource {
     static constexpr UINT flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_ASYNCWINDOWPOS;
     std::atomic_uint expected{0},matches{0};
     std::atomic_bool windowed{false};
+    // After END the XR capture path no longer observes buffer sizes.
+    // Only native successful Presents from the game may confirm restoration.
+    std::atomic_uint exitSize{0},exitFrames{0};
+    void WatchExit() {
+        exitFrames=0;
+        exitSize=Size(width,height);
+    }
+    void ObserveExit(UINT w,UINT h,HRESULT result,UINT presentFlags) {
+        const auto target=exitSize.load();
+        if(!target || (presentFlags&DXGI_PRESENT_TEST))return;
+        if(result!=S_OK || Size(w,h)!=target)exitFrames=0;
+        else if(exitFrames<4)++exitFrames;
+    }
     static unsigned Size(unsigned w,unsigned h) { return MAKELONG(w,h); }
     bool Request(HWND h,ULONGLONG now) {
         RECT r{};DWORD owner=0;

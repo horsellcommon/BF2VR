@@ -102,7 +102,20 @@ int main() {
         for(int i=0;i<4;++i)square.Observe(16,16,16,16);
         square.Tick(false,40);require(square.state==square.Idle,"verified restore");
         require(square.Request(probe.window,50),"repeat request");verifySize(2160);
+        square.WatchExit();
+        square.ObserveExit(2160,2160,S_OK,0);
+        square.ObserveExit(16,16,S_OK,DXGI_PRESENT_TEST);
+        require(!square.exitFrames,"ignore square and test presents on shutdown");
         square.Tick(true,5051);verifySize(16);
+        square.ObserveExit(16,16,S_OK,0);
+        square.ObserveExit(16,16,DXGI_STATUS_OCCLUDED,0);
+        require(!square.exitFrames,"occlusion breaks desktop confirmation");
+        for(int frame=0;frame<4;++frame) {
+            DXGI_SWAP_CHAIN_DESC desc{};
+            require(SUCCEEDED(resizeChain->GetDesc(&desc)),"restored chain description");
+            square.ObserveExit(desc.BufferDesc.Width,desc.BufferDesc.Height,resizeChain->Present(0,0),0);
+        }
+        require(square.exitFrames==4,"native Present continues after restoration");
         require(square.state==square.Restoring,"timeout restores desktop");
         resizeChain=nullptr;
         const LPARAM originalMouse=MAKELPARAM(7,9);SendMessageW(probe.window,WM_MOUSEMOVE,0,originalMouse);

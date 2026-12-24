@@ -38,14 +38,33 @@ void ReadHorizontalScale(const std::filesystem::path& folder) {
     Runtime::horizontalScale=value;
 }
 void Shutdown() {
-    if(squareSource.state!=SquareSource::Idle) squareSource.Restore(GetTickCount64());
-    Runtime::enabled = false;
-    std::lock_guard lock(Runtime::mutex);
-    Logging::Log(Runtime::desktopAuditOnly ? "[CORE] Disabling desktop audit" : "[CORE] Disabling VR and restoring settings");
+    Logging::Log("[CORE] Stopping VR callbacks");
+    Runtime::enabled=false;
+    {
+        // Drain in-flight frame/camera work before releasing shared resources.
+        // Window messages, input release and XR shutdown can all wait for
+        // other threads, so none of those operations may hold this mutex.
+        std::lock_guard lock(Runtime::mutex);
+        if(!Runtime::desktopAuditOnly)BF2Service::Uninitialize();
+    }
+    Logging::Log("[CORE] Camera restored; releasing HUD and input");
     D3DService::Uninitialize();
     if(!Runtime::desktopAuditOnly) {
+        Logging::Log("[CORE] Closing OpenXR");
         OpenXRService::Uninitialize();
-        BF2Service::Uninitialize();
+    }
+    if(squareSource.state!=SquareSource::Idle) {
+        Logging::Log("[CORE] Requesting desktop size after VR shutdown");
+        squareSource.WatchExit();
+        const auto start=GetTickCount64();
+        if(squareSource.Restore(start)) {
+            while(squareSource.exitFrames<4 && GetTickCount64()-start<5000 &&
+                  IsWindow(squareSource.window))Sleep(20);
+            Logging::Log(squareSource.exitFrames>=4 ?
+                "[CORE] Four successful desktop frames at original resolution" :
+                "[CORE] Desktop frames unconfirmed after resize");
+        } else Logging::Log("[CORE] Desktop resize request failed");
+        squareSource.exitSize=0;
     }
     SetUnhandledExceptionFilter(previousFilter);
     CrashTrace::Stop();

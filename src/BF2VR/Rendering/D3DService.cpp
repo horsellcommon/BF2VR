@@ -131,6 +131,7 @@ bool AllowGameplayHudTransform() {
 template<class Draw> void ExecuteHudDraw(ID3D11DeviceContext* context,Draw&& draw) {
     if(insideHudTransform || context!=D3DService::pContext || !Runtime::enabled || !hudEnabled || !hudMayBeBound) { draw();return; }
     std::lock_guard lock(Runtime::mutex);
+    if(!Runtime::enabled) {draw();return;}
     const bool overlayReady=hudOverlayFrame==uiPlacementFrame && hudOverlayView;
     const bool menuMode=!overlayReady && !AllowGameplayHudTransform();
     if(menuMode && !MenuInput::CanScaleMenu()) { MenuInput::SetVisualActive(false);draw();return; }
@@ -193,7 +194,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;context->OMGetRenderTargets(1,&target,nullptr);
     if(target.Get()!=key) {draw();return;}
     std::lock_guard lock(Runtime::mutex);
-    if(!selectedHudResource || selectedHudTargetKey.load()!=key) {draw();return;}
+    if(!Runtime::enabled || !selectedHudResource || selectedHudTargetKey.load()!=key) {draw();return;}
     lastHudProducer=uiPlacementFrame;
     if(uiCursorFrame!=uiPlacementFrame) {
         uiCursorFrame=uiPlacementFrame;uiCursorAllowed=Runtime::hudAnchorsEnabled && AllowGameplayHudTransform();
@@ -299,7 +300,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
 
 thread_local bool insideNativeDraw=false;
 template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,unsigned first,Draw&& original) {
-    if(insideNativeDraw) {original();return;}
+    if(!Runtime::enabled || insideNativeDraw) {original();return;}
     struct Guard {Guard(){insideNativeDraw=true;}~Guard(){insideNativeDraw=false;}} guard;
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
     RecordDraw(context,kind,count,instances);
@@ -364,7 +365,7 @@ void SaveAuditSurfaces() {
 void RecordDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances) {
     if(insideHudTransform || !auditActive || context!=D3DService::pContext)return;
     std::lock_guard lock(Runtime::mutex);
-    if(auditActive && auditRows.size()<8192) {
+    if(Runtime::enabled && auditActive && auditRows.size()<8192) {
         const auto row=SnapshotDraw(context,kind,count,instances);auditRows.push_back(row);
         if(Runtime::desktopAuditOnly)MarkerCameraAudit::Draw(context,row.width,row.height,row.depth,row.blend);
         if(!row.depth && row.blend && row.width>=640 && row.height>=480 && auditSurfaces.size()<8) {
@@ -548,6 +549,7 @@ void TrackHudResources(ID3D11DeviceContext* context,UINT first,UINT count,ID3D11
     if(!insideHudTransform && context==D3DService::pContext && Runtime::enabled && hudEnabled && views &&
        first<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && count<=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT-first) {
         std::lock_guard lock(Runtime::mutex);
+        if(!Runtime::enabled)return;
         for(UINT i=0;i<count;++i) {
             bool match=false;
             if(views[i] && selectedHudResource) {
@@ -656,6 +658,17 @@ void ApplyQuestLook(HWND window) {
 HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT flags) {
     // Ignore other swapchains: the methods are shared across D3D11 objects.
     if (flags & DXGI_PRESENT_TEST) return presentHook.call<HRESULT>(swapChain, interval, flags);
+    // A resize may synchronously need the window thread. Never wait on
+    // the VR lock once shutdown has started, even during XR destruction.
+    if(!Runtime::enabled) {
+        const HRESULT result=presentHook.call<HRESULT>(swapChain,interval,flags);
+        if(squareSource.exitSize.load() && swapChain==pSwapChain) {
+            DXGI_SWAP_CHAIN_DESC desc{};
+            if(SUCCEEDED(swapChain->GetDesc(&desc)))
+                squareSource.ObserveExit(desc.BufferDesc.Width,desc.BufferDesc.Height,result,flags);
+        }
+        return result;
+    }
     bool gamePresent = false;
     const auto entry = Timing::Clock::now();
     {
@@ -840,6 +853,7 @@ int D3DService::Uninitialize() {
     hudOverlayTarget.Reset();hudOverlayView.Reset();hudOverlayFrame=~0ull;
     selectedHudView.Reset();selectedHudResource.Reset();selectableSurfaces.clear();hudTransform.reset();
     auditActive=false;auditPending=false;startupSelection=false;autoHudDiscovery=false;
+    auditSurfaces.clear();auditRows.clear();
     RestoreUITargets();
     frameBlitter.reset();
     // Detours stay resident and pass through; removing live trampolines is unsafe.
