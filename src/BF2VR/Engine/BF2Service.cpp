@@ -38,6 +38,7 @@ float appliedFov=Runtime::defaultCameraFov;
 struct ViewSnapshot { float aspect, width, height; };
 std::unordered_map<RenderView*, ViewSnapshot> viewSnapshots;
 CameraAnchor cameraAnchor;
+StartupLift startupLift;
 RenderView* anchorOwner=nullptr;
 Matrix4 hudNative{},hudEye{},hudProjection{},hudSourceProjection{};bool hudCameraValid=false,hudProjectionValid=false,hudTrial=false;
 }
@@ -76,6 +77,12 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     if (Runtime::poseEnabled) {
     if (Runtime::followCharacterCamera) {
         if(anchorOwner!=a2) { cameraAnchor.Reset();anchorOwner=a2; }
+        if(OpenXRService::RenderEye()==0 && startupLift.Sample(
+            OpenXRService::xrFrameState.predictedDisplayTime*1e-9,headCenterMatrix.o.y,
+            OpenXRService::poseTracked && OpenXRService::xrFocused)) {
+            cameraAnchor.Recenter();
+            Logging::Log("[CAMERA] Startup headset lift settled; recentered");
+        }
         Matrix4 followed{};
         if(cameraAnchor.Apply(a2->transform,viewMatrix,headCenterMatrix,followed,Runtime::worldUnitsPerMeter.load())) {
             a2->transform=followed;inGame=true;hudEye=followed;hudCameraValid=cameraAnchor.Native(hudNative);
@@ -282,7 +289,7 @@ bool BF2Service::HudReprojection(float* rows) {
 }
 void BF2Service::ResetCameraAnchor(bool recenterOnly) {
     hudCameraValid=hudProjectionValid=false;
-    if(recenterOnly)cameraAnchor.Recenter();
+    if(recenterOnly) { startupLift.Cancel();cameraAnchor.Recenter(); }
     else { cameraAnchor.Reset();anchorOwner=nullptr; }
 }
 

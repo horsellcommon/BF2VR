@@ -121,6 +121,21 @@ int main() {
             XrView v{XR_TYPE_VIEW};v.pose.orientation={0,std::sin(yaw/2),0,std::cos(yaw/2)};
             v.pose.position={x,y,z};return fromOpenXR(v);
         };
+        BF2VR::StartupLift lift,manual,expired;
+        require(!lift.Sample(1,.75f,false),"desk reference");
+        manual.Sample(1,.75f,true);manual.Cancel();
+        expired.Sample(1,.75f,true);
+        int corrections=0;
+        for(int i=1;i<100;++i) {
+            const double t=1+i*.05;
+            const float y=i<15?.92f:i<20?1.5f:1.24f;
+            if(lift.Sample(t,y,i>30)) {
+                require(i>=46,"wait for stable tracked lift");
+                ++corrections;
+            }
+            require(!manual.Sample(t,y,true) && !expired.Sample(t+121,y,true),"respect manual recenter and expiry");
+        }
+        require(corrections==1,"desk lift corrected exactly once");
         BF2VR::CameraAnchor anchor;
         const auto base=pose(1.5707963f,10,2,8), center=pose(.4f,1,1.7f,3);
         const auto eyeOffset=pose(0,-.032f,0,0);

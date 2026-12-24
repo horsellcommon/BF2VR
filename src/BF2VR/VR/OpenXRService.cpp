@@ -244,6 +244,8 @@ bool OpenXRService::PrepareDraw() {
         XrViewState state{XR_TYPE_VIEW_STATE}; uint32_t count = 0;
         poseValid = Check(xrLocateViews(xrSession, &locate, &state, 2, &count, views.data()), "locate views") && count == 2 &&
             (state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
+        poseTracked=poseValid && (state.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) &&
+            (state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT);
         if (xrFocused) ActionsService::SyncActions(); else ActionsService::ResetInput();
         if (!shouldRender || !poseValid) { EndFrame(false); return false; }
         // Preserve the actual tracking centre and both swapchains. Change only

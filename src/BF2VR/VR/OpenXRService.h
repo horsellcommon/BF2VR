@@ -40,6 +40,7 @@ class OpenXRService {
     static inline XrFrameState xrFrameState{XR_TYPE_FRAME_STATE};
     static inline XrSpace xrSpace = XR_NULL_HANDLE;
     static inline bool xrRunning = false, xrFocused = false, xrExiting = false;
+    static inline bool poseTracked = false;
     static inline bool poseValid = false;
     static inline bool uiLayerEnabled = true;
     static inline std::atomic_bool renderReady = false;

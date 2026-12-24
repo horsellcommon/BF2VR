@@ -2,6 +2,26 @@
 #include <Types.h>
 #include <cmath>
 namespace BF2VR {
+// One opportunity per session. Measure in tracking metres before world scaling.
+class StartupLift {
+    bool started=false, done=false;
+    double start=0, since=0, previous=0;
+    float baseline=0, level=0;
+public:
+    void Cancel() { done=true; }
+    bool Sample(double now,float y,bool tracked) {
+        if(done)return false;
+        if(!std::isfinite(y) || !std::isfinite(now)) { since=0;return false; }
+        if(!started) { started=true;start=now;baseline=y; }
+        if(now-start>120) { done=true;return false; }
+        if(now-previous>.15 || now<previous)since=0;
+        previous=now;
+        if(!tracked || y-baseline<.30f) { since=0;return false; }
+        if(!since || std::abs(y-level)>.035f) { since=now;level=y;return false; }
+        if(now-since<.8)return false;
+        done=true;return true;
+    }
+};
 inline Vec4 RigidVector(const Matrix4& m,const Vec4& v) {
     return {m.x.x*v.x+m.y.x*v.y+m.z.x*v.z,
             m.x.y*v.x+m.y.y*v.y+m.z.y*v.z,
