@@ -24,6 +24,8 @@
 #include <CameraAnchor.h>
 #include <AimProjection.h>
 #include <unordered_map>
+#include <intrin.h>
+#include <format>
 
 namespace BF2VR {
 namespace {
@@ -32,6 +34,7 @@ struct PostSnapshot { bool raytrace, lens; int32_t dof; float blur; };
 std::unordered_map<WorldRenderSettings*, WorldSnapshot> worldSnapshots;
 std::unordered_map<GlobalPostProcessSettings*, PostSnapshot> postSnapshots;
 std::unordered_map<GameRenderSettings*, float> fovSnapshots;
+float appliedFov=Runtime::defaultCameraFov;
 struct ViewSnapshot { float aspect, width, height; };
 std::unordered_map<RenderView*, ViewSnapshot> viewSnapshots;
 CameraAnchor cameraAnchor;
@@ -52,15 +55,20 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     if (!isValidPtr(gameRenderer)) {
         return toReturn;
     }
-    if (!isValidPtr(gameRenderer->gameRenderSettings)) return toReturn;
-    if (Runtime::visualEnabled) {
-    fovSnapshots.try_emplace(gameRenderer->gameRenderSettings, gameRenderer->gameRenderSettings->forceFov);
-    gameRenderer->gameRenderSettings->forceFov = 100;  // Fixes some occulsion culling stuff and reflections
-    }
+    if (a2 != gameRenderer->renderView) return toReturn;
 
-    // Wrong camera to update
-    if (a2 != reinterpret_cast<void*>(gameRenderer->renderView)) {
-        return toReturn;
+    // The native camera FOV is independent of the optional post-processing hooks.
+    // Only change the observed default on the verified renderer layout.
+    auto* settings=gameRenderer->gameRenderSettings;
+
+    if (Runtime::projectionEnabled && Runtime::nativeSubmissionFov && isValidPtr(settings) &&
+        (settings->forceFov == -1.f || (fovSnapshots.count(settings) && settings->forceFov==appliedFov)) && std::isfinite(settings->resolutionScale) &&
+        settings->resolutionScale >= .25f && settings->resolutionScale <= 2.f) {
+        fovSnapshots.try_emplace(settings,settings->forceFov);
+        appliedFov=Runtime::cameraFov.load();
+        if(settings->forceFov!=appliedFov) settings->forceFov=appliedFov;
+        static bool logged=false;
+        if (!logged) { Logging::Log(std::format("[BF2] Native camera FOV set to {:.0f} degrees",appliedFov)); logged=true; }
     }
 
     static bool cameraLogged = false;
@@ -312,14 +320,10 @@ Matrix4* BF2Service::ProjectionOverride(RenderView* view, Matrix4* output, void*
 }
 
 int BF2Service::Initialize() {
+    if (!ValidateGameAddresses()) return -1;
     RefreshMainView();
     // The inspected routine takes (RenderView*, Matrix4* output, camera*) and
     // returns output. Reject a mismatched prologue instead of trusting the RVA.
-    const unsigned char expected[]{0x49,0x89,0xe3,0x53,0x48,0x81,0xec,0xb0,0x00,0x00,0x00};
-    const auto* address = reinterpret_cast<const void*>(OFFSETMAKEPROJECTION);
-    if (!IsReadable(address, sizeof(expected)) || memcmp(address, expected, sizeof(expected)) != 0) {
-        Logging::Log("[BF2] Projection-generator signature does not match inspected game build"); return -1;
-    }
     auto result = safetyhook::InlineHook::create(reinterpret_cast<void*>(OFFSETMAKEPROJECTION),
         reinterpret_cast<void*>(ProjectionOverride), safetyhook::InlineHook::StartDisabled);
     if (!result) { Logging::Log("[BF2] Projection-generator hook creation failed", static_cast<int>(result.error().type)); return -1; }
@@ -328,11 +332,7 @@ int BF2Service::Initialize() {
         Logging::Log("[BF2] Projection-generator hook enable failed", static_cast<int>(enabled.error().type)); return -1;
     }
     Logging::Log("[BF2] Projection-generator hook installed; late source-copy/epilogue overrides removed");
-    const unsigned char earlyExpected[]{0x44,0x89,0xc0,0x49,0x89,0x6b,0x18,0x23,0x81,0xf0,0,0,0};
     auto* earlyAddress = reinterpret_cast<void*>(OFFSETEARLYVIEW);
-    if (!IsReadable(earlyAddress, sizeof(earlyExpected)) || memcmp(earlyAddress, earlyExpected, sizeof(earlyExpected))) {
-        Logging::Log("[BF2] Early view-builder signature mismatch"); return -1;
-    }
     auto early = safetyhook::MidHook::create(earlyAddress, [](safetyhook::Context& ctx) {
         // Compare addresses only before the lock: never dereference the cached view.
         if (!Runtime::enabled || !Runtime::cameraEnabled || reinterpret_cast<RenderView*>(ctx.rcx) != cachedMainView.load()) return;
@@ -359,29 +359,8 @@ int BF2Service::Initialize() {
     // clips a 2704-high view inside a 1440-high desktop backbuffer.
     Logging::Log("[BF2] Native game viewport retained; XR dimensions used only for destination textures");
 
-    safetyhook::MidHookFn postFn = [](safetyhook::Context& ctx) {
-        std::lock_guard lock(Runtime::mutex);
-        if (!Runtime::enabled) return;
-        GlobalPostProcessSettings* settings = reinterpret_cast<GlobalPostProcessSettings*>(ctx.r8);
-        if (isValidPtr(settings)) {
-            postSettings = settings;
-        }
-    };
-    postHook = safetyhook::create_mid(reinterpret_cast<void*>(OFFSETPOST), postFn);
-    if (!postHook) {
-        Logging::Log("[BF2] Post processing hook failed to install");
-        return -1;
-    }
-
-    safetyhook::MidHookFn gamepadUpdateFn = [](safetyhook::Context& ctx) {
-        GamepadUpdate(reinterpret_cast<GamepadState*>(ctx.rbx));
-    };
-    gamepadHook = safetyhook::create_mid(reinterpret_cast<void*>(OFFSETGAMEPADUPDATE), gamepadUpdateFn);
-    if (!gamepadHook) {
-        Logging::Log("[BF2] Gamepad hook failed to install.");
-        return -1;
-    }
-
+    // No verified post-processing or gamepad callbacks on this build.
+    Logging::Log("[BF2] Native visuals retained. Quest uses keyboard and mouse bindings.");
     return 0;
 }
 
@@ -395,7 +374,7 @@ void BF2Service::RestoreVisualSettings() {
     }
     viewSnapshots.clear();
     // Keep pass-through hooks alive: callbacks may have entered before disable.
-    for (const auto& [settings, original] : fovSnapshots) if (isValidPtr(GameRenderer::GetInstance()) && GameRenderer::GetInstance()->gameRenderSettings == settings && isValidPtr(settings)) settings->forceFov = original;
+    for (const auto& [settings, original] : fovSnapshots) if (isValidPtr(GameRenderer::GetInstance()) && GameRenderer::GetInstance()->gameRenderSettings == settings && isValidPtr(settings) && settings->forceFov==appliedFov) settings->forceFov = original;
     for (const auto& [settings, original] : worldSnapshots) if (WorldRenderSettings::GetInstance() == settings && isValidPtr(settings)) {
         settings->aaDisocclusionFactor = original.aa;
         settings->localReflectionEnable = original.reflection;

@@ -6,6 +6,8 @@ namespace BF2VR {
 // Hooks remain resident until process exit. Serialize shared engine/XR state,
 // but never hold this lock while calling the original engine camera or Present.
 struct Runtime {
+    static constexpr float defaultCameraFov=105.f;
+    static inline std::atomic<float> cameraFov{defaultCameraFov};
     static inline std::recursive_mutex mutex;
     static inline std::atomic_bool enabled = false;
     static inline std::atomic_bool hudAnchorsEnabled=false;

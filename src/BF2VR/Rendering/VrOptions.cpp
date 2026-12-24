@@ -22,6 +22,7 @@ constexpr std::array options{
     Option{L"Gameplay HUD scale",L"HudScale.txt",.25f,1.f,.05f},
     Option{L"Turn speed",L"TurnSpeed.txt",100.f,2000.f,50.f},
     Option{L"Anchor crosshair and markers",nullptr,0.f,1.f,1.f},
+    Option{L"Camera FOV",L"",90.f,115.f,1.f},
     Option{L"Recenter headset",nullptr,0.f,0.f,0.f}
 };
 constexpr UINT width=VrOptions::Width,height=VrOptions::Height;
@@ -42,6 +43,7 @@ float Value(int row) {
     case 4:return Runtime::hudScale;
     case 5:return Runtime::questLookSpeed;
     case 6:return Runtime::hudAnchorsEnabled?1.f:0.f;
+    case 7:return Runtime::cameraFov.load();
     default:return 0.f;
     }
 }
@@ -49,10 +51,11 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     std::array<std::wstring,options.size()> lines;
     std::wstring text;
     for(int i=0;i<static_cast<int>(options.size());++i) {
-        auto value=i==5?std::format(L"{:.0f}",Value(i)):
+        auto value=i==7?std::format(L"{:.0f}%",Value(i)):i==5?std::format(L"{:.0f}",Value(i)):
             i<5?std::format(L"{:.3f}",Value(i)):
             i==6?(Value(i)>0?L"On":L"Off"):L"Enter";
         lines[i]=std::format(L"{}     {}",options[i].label,value);
+        if(i==7)lines[i]=std::format(L"Camera FOV     {:.0f} degrees",Value(i));
         if(i==2)lines[i]+=std::format(L"  ({}x{})",OpenXRService::swapchainWidth,OpenXRService::swapchainHeight);
         text+=lines[i];
     }
@@ -82,14 +85,14 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     RECT rect{0,0,width,height};
     auto brush=CreateSolidBrush(RGB(22,28,38));
     FillRect(dc,&rect,brush);DeleteObject(brush);
-    rect={16,65+row*49,width-16,110+row*49};
+    rect={16,65+row*44,width-16,106+row*44};
     brush=CreateSolidBrush(RGB(43,64,92));
     FillRect(dc,&rect,brush);DeleteObject(brush);
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,RGB(244,246,255));
     TextOutW(dc,26,16,L"BF2VR OPTIONS",13);
     for(int i=0;i<static_cast<int>(options.size());++i)
-        TextOutW(dc,28,71+i*49,lines[i].data(),static_cast<int>(lines[i].size()));
+        TextOutW(dc,28,71+i*44,lines[i].data(),static_cast<int>(lines[i].size()));
     constexpr wchar_t footer[]=L"Up / Down: select    Left / Right: change    F7: close";
     TextOutW(dc,25,476,footer,static_cast<int>(std::size(footer)-1));
     GdiFlush();
@@ -117,8 +120,8 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     const int row=selected;
     if(key==VK_UP || key==VK_DOWN)
         selected=(row+static_cast<int>(options.size())+(key==VK_UP?-1:1))%static_cast<int>(options.size());
-    else if(key==VK_RETURN && row==7)recenter=true;
-    else if((key==VK_LEFT || key==VK_RIGHT) && row<7)
+    else if(key==VK_RETURN && row==8)recenter=true;
+    else if((key==VK_LEFT || key==VK_RIGHT) && row<8)
         adjustment=(row+1)*(key==VK_LEFT?-1:1);
     return true;
 }
@@ -133,6 +136,10 @@ bool VrOptions::Update() {
     const int change=adjustment.exchange(0);
     if(!change)return false;
     const int row=std::abs(change)-1;
+    if(row==7) {
+        Runtime::cameraFov=std::clamp(Value(row)+(change>0?1.f:-1.f),90.f,115.f);
+        return true;
+    }
     const auto& option=options[row];
     const float value=std::clamp(Value(row)+(change>0?option.step:-option.step),option.low,option.high);
     if(row==6) {

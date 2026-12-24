@@ -1,21 +1,22 @@
-# BF2VR Improved 0.3.1
+# BF2VR Improved 0.3.2
 
-An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. _If you use this mod online then you risk a ban._
-
-# **_CURRENTLY UNUSABLE DUE TO RECENT UPDATE. WORKING ON A FIX._**
+An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. *If you use this mod online then you risk a ban.*
 
 ## Requirements and setup
 
 - Battlefront II with these settings: DirectX 12 off, TAA High, and Borderless window mode.
+
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
 Keep the extracted mod files together in their own folder. Start your OpenXR runtime and enter an offline match. Face forward, run `Loader.exe`, and press Enter at its prompt. Press End to disable the mod. Restart Battlefront before loading the DLL again.
 
 ## Quest controller mappings
 
+Quest controls use the game’s default keyboard and mouse bindings. If you’ve remapped those controls, the actions below may differ.
+
 | Quest control | Action |
-| --- | --- |
-| Left stick | Move |
+| - | - |
+| Left stick | Move in eight directions at a fixed speed |
 | Right stick | Look |
 | Left trigger | Aim / zoom |
 | Right trigger | Fire in gameplay / click in Battlefront menus |
@@ -24,17 +25,25 @@ Keep the extracted mod files together in their own folder. Start your OpenXR run
 | Left X | Left ability |
 | Left Y | Right ability |
 | Left X + Y | Middle ability |
-| Left stick click | Toggle sprint |
+| Left stick click | Click while moving forward to sprint. Click again or stop moving forward to cancel. |
 | Right stick click | Tap to switch shoulders / hold to switch first or third person |
 | Left grip | Open or close the pause menu |
 
-Turn Speed defaults to 1500 and can be adjusted in F7.
-
 ## F7 options overlay
 
-With Battlefront focused, press F7 to open or close the overlay. Use Up/Down to select, Left/Right to change a value, and Enter to recenter headset.
+Press F7 to open or close the overlay during gameplay. Use Up/Down to select, Left/Right arrow keys to change a value, and Enter to select. **Some** of these settings are defunct or will become defunct as the project matures and will be removed in a future release.
 
-The F7 panel adjusts world units per metre, menu size, gameplay HUD size, projection render scale, sharpening, and crosshair and marker anchoring. The starting HUD and menu scale is 25%. Projection scale starts at 1.15× and can request up to 2.0× per dimension. Actual dimensions are shown in the panel and depend on the runtime's limits. If a live resize fails, the mod retains the current images. Higher settings can increase GPU and memory use. This setting scales the OpenXR projection images while Battlefront's own rendering resolution is separate.
+Camera FOV defaults at 105°. You can adjust it during play if you happen to see a black strip at the edge of your view.
+
+You can adjust world units per metre, menu size, gameplay HUD size, projection render scale (Absolutely useless.), sharpening, and crosshair/marker anchoring.
+
+## Known Issues
+
+- Headset image looks absolutely terrible at the moment.
+
+- Unable to vent weapon using controllers.
+
+- Objective and player HUD markers may stray from their fixed position temporarily during gameplay.
 
 ## Troubleshooting and removal
 
@@ -42,7 +51,7 @@ The local log is in `Documents/BF2VR/BF2VR.txt`. The loader injects a DLL into t
 
 ## Source and validation
 
-The corresponding source and pinned dependencies are in `BF2VR-0.3.0-source.zip`. All four offline regression suites passed, including the OpenXR allocation cap, live fallback, and overlay layer tests.
+The corresponding source and pinned dependencies are in `BF2VR-0.3.2-source.zip`.
 
 ## Credits
 

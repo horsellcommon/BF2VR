@@ -64,6 +64,44 @@ public:
     }
 };
 QuestKey pauseKey(VK_ESCAPE,"Escape"),perspectiveKey('C',"Perspective");
+QuestKey forwardKey('W',"Forward"),backKey('S',"Back"),leftKey('A',"Left"),rightKey('D',"Right");
+QuestKey jumpKey(VK_SPACE,"Jump"),sprintKey(VK_LSHIFT,"Sprint"),crouchKey('X',"Crouch");
+QuestKey leftAbility('Q',"Left ability"),rightAbility('F',"Right ability"),middleAbility('E',"Middle ability");
+QuestWalk walk;
+QuestAbilities abilities;
+QuestSprint sprintPress;
+QuestPress crouchPress,jumpPress;
+QuestHold fireHold;
+bool firing=false;
+
+void UpdateQuestGameplay(bool active) {
+    const auto& stick=ActionsService::walkValue;
+    walk.Update(active && stick.isActive,stick.currentState.x,stick.currentState.y);
+    forwardKey.Hold(walk.y>0);backKey.Hold(walk.y<0);
+    leftKey.Hold(walk.x<0);rightKey.Hold(walk.x>0);
+    auto pulse=[active](QuestKey& key,QuestPress& state,const XrActionStateBoolean& button) {
+        key.Update(active,state.Update(active && button.isActive,button.currentState!=XR_FALSE));
+    };
+    const auto& l3=ActionsService::stickClick[0];
+    const bool sprintActive=active && stick.isActive && l3.isActive;
+    const bool sprint=sprintPress.Update(sprintActive,l3.currentState!=XR_FALSE,walk.y>0,GetTickCount64());
+    sprintKey.Hold(sprint);
+    pulse(jumpKey,jumpPress,ActionsService::jumpValue);
+    pulse(crouchKey,crouchPress,ActionsService::crouchValue);
+    const auto& x=ActionsService::leftAbilityValue;
+    const auto& y=ActionsService::rightAbilityValue;
+    const int action=abilities.Update(active && (x.isActive || y.isActive),
+        x.isActive && x.currentState,y.isActive && y.currentState,GetTickCount64());
+    leftAbility.Update(active,action==1);rightAbility.Update(active,action==2);
+    middleAbility.Update(active,action==3);
+    const auto& trigger=ActionsService::triggerValue[1];
+    const bool fire=fireHold.Update(active && trigger.isActive,trigger.currentState>(firing?.35f:.55f));
+    if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
+        INPUT event{};event.type=INPUT_MOUSE;
+        event.mi.dwFlags=fire?MOUSEEVENTF_LEFTDOWN:MOUSEEVENTF_LEFTUP;
+        if(SendInput(1,&event,sizeof(event))==1)firing=fire;
+    }
+}
 void SetQuestAim(bool aim) {
     if(aim==aimDown)return;
     INPUT event{};
@@ -82,6 +120,7 @@ void UpdateQuestMenuAndAim() {
     const auto& trigger=ActionsService::triggerValue[0];
     const bool gameplay=active && GetCursorInfo(&cursor) && !(cursor.flags&CURSOR_SHOWING);
     const bool aim=gameplay && !pause && trigger.isActive && trigger.currentState>(aimDown?.4f:.55f);
+    UpdateQuestGameplay(gameplay && !pause);
     SetQuestAim(aim);
     pauseKey.Update(active,pause);
     const auto& rightClick=ActionsService::stickClick[1];
@@ -152,6 +191,7 @@ void MenuInput::Initialize(HWND h) {
 }
 void MenuInput::Shutdown() {
 #ifndef BF2VR_MENU_INPUT_TEST
+    UpdateQuestGameplay(false);
     SetQuestAim(false);
     pauseKey.Update(false,false);perspectiveKey.Hold(false);
     pausePress.Update(false,false);perspectiveHold.Update(false,false);

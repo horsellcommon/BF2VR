@@ -84,8 +84,9 @@ DWORD WINAPI MainThread(void*) {
     previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
     Logging::Log("[CORE] BF2VR improved; offline Arcade only");
     CrashTrace::Start();
-    Logging::Log("[CORE] Candidate 52; crouch and held perspective");
-    Logging::Log("[CORE] Using inherited game offsets with ASLR relocation and page checks; game-build compatibility is not signature-verified");
+    Logging::Log("[CORE] BF2VR 0.3.2");
+    Runtime::nativeSubmissionFov=true;
+    Runtime::visualEnabled=false;
     wchar_t modulePath[32768]{};
     GetModuleFileNameW(pinned, modulePath, 32768);
     const auto folder = std::filesystem::path(modulePath).parent_path();
@@ -95,12 +96,21 @@ DWORD WINAPI MainThread(void*) {
     ReadProjectionScale(folder);
     Runtime::questInputTrace=GetFileAttributesW((folder/L"QuestInputTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     bool failed=false;
+    if(!ValidateGameAddresses()) {
+        Logging::Log("[CORE] Unsupported game image or camera signature. No hooks installed.");
+        // Full shutdown touches the renderer, which has not been validated.
+        Runtime::enabled=false;
+        SetUnhandledExceptionFilter(previousFilter);
+        CrashTrace::Stop();
+        FreeConsole();
+        return 1;
+    }
     if(Runtime::desktopAuditOnly) {
         Runtime::cameraEnabled=false;Runtime::visualEnabled=false;Runtime::poseEnabled=false;
         Logging::Log("[CORE] DESKTOP AUDIT ONLY: no OpenXR session, camera hooks or controller hooks");
         failed=D3DService::CaptureResources() || D3DService::Initialize();
     } else {
-        failed=!ValidateGameAddresses() || D3DService::CaptureResources() ||
+        failed=D3DService::CaptureResources() ||
             OpenXRService::Initialize() || ActionsService::Initialize() ||
             BF2Service::Initialize() || D3DService::Initialize();
     }
@@ -120,7 +130,6 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
     Runtime::enabled=true;
     Logging::Log("[CORE] Ready. END or StopMod.flag disables the mod. Full restart required to reload.");
     const auto captureOnlyFlag = std::filesystem::path(modulePath).parent_path() / L"CaptureOnly.flag";
-    const auto nativeVisualsFlag = std::filesystem::path(modulePath).parent_path() / L"NativeVisuals.flag";
     std::string lastHudSelection;
     std::string lastScaleText;
     unsigned controlPoll = 0;
@@ -234,7 +243,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
                                    "[STEREO] Completed eye images NORMAL; pose/FOV metadata unchanged");
             }
             const bool camera = GetFileAttributesW(captureOnlyFlag.c_str()) == INVALID_FILE_ATTRIBUTES;
-            const bool visual = camera && GetFileAttributesW(nativeVisualsFlag.c_str()) == INVALID_FILE_ATTRIBUTES;
+            constexpr bool visual=false;
             const bool pose = GetFileAttributesW((folder / L"NativePose.flag").c_str()) == INVALID_FILE_ATTRIBUTES;
             const bool projection = GetFileAttributesW((folder / L"NativeProjection.flag").c_str()) == INVALID_FILE_ATTRIBUTES;
             const bool culling = GetFileAttributesW((folder / L"NoForcedCulling.flag").c_str()) == INVALID_FILE_ATTRIBUTES;

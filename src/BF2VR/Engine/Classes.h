@@ -49,17 +49,31 @@ template<class T> inline T* ReadPointer(uintptr_t address) {
     T* value = *reinterpret_cast<T**>(address);
     return isValidPtr(value) ? value : nullptr;
 }
+// Both signatures must match before reading renderer globals or installing either hook.
+inline constexpr unsigned char projectionBytes[]{
+    0x4c,0x8b,0xdc,0x53,0x48,0x81,0xec,0xb0,0,0,0,0x80,0xb9,0xee,0,0,0,0,
+    0x48,0x8b,0xda,0x0f,0x10,0x81,0xb4,0,0,0};
+inline constexpr unsigned char earlyViewBytes[]{
+    0x41,0x8b,0xc0,0x49,0x89,0x6b,0x18,0x23,0x81,0xf0,0,0,0,
+    0x48,0x8b,0xf2,0x49,0x89,0x7b,0xe8,0x41,0x8b,0xf8,0x48,0x8b,0xd9,0xa8,1};
 inline bool ValidateGameAddresses() {
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     const auto end = base + nt->OptionalHeader.SizeOfImage;
-    for (auto address : {OFFSETEARLYVIEW, OFFSETMAKEPROJECTION, OFFSETGAMEPADUPDATE, OFFSETPOST}) {
+    for (auto address : {OFFSETEARLYVIEW, OFFSETMAKEPROJECTION}) {
         MEMORY_BASIC_INFORMATION info{};
         if (address < base || address >= end || !VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) ||
             info.State != MEM_COMMIT || !(info.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
     }
-    for (auto address : {OFFSETGAMECONTEXT, OFFSETLOCALAIMER, OFFSETWORLDRENDERSETTINGS, OFFSETDXRENDERER, OFFSETGAMERENDERER})
+    if (nt->OptionalHeader.SizeOfImage != 0x4977000) return false;
+    for (auto address : {OFFSETEARLYVIEW, OFFSETMAKEPROJECTION}) {
+        const auto* code = reinterpret_cast<const void*>(address);
+        const bool early = address == OFFSETEARLYVIEW;
+        const auto size = early ? sizeof(earlyViewBytes) : sizeof(projectionBytes);
+        if (!IsReadable(code, size) || memcmp(code, early ? earlyViewBytes : projectionBytes, size)) return false;
+    }
+    for (auto address : {OFFSETDXRENDERER, OFFSETGAMERENDERER})
         if (address < base || address + sizeof(void*) > end || !IsReadable(reinterpret_cast<void*>(address), sizeof(void*))) return false;
     return true;
 }

@@ -23,8 +23,8 @@ static const DWORD64 OFFSETGAMECONTEXT = GameAddress(0x143DD7948);
 static const DWORD64 OFFSETLOCALAIMER = GameAddress(0x14406E610);
 
 static const DWORD64 OFFSETWORLDRENDERSETTINGS = GameAddress(0x143D7B068);
-static const DWORD64 OFFSETDXRENDERER = GameAddress(0x143FFBA28);
-static const DWORD64 OFFSETGAMERENDERER = GameAddress(0x143ffbe10);
+static const DWORD64 OFFSETDXRENDERER = GameAddress(0x14405B778);
+static const DWORD64 OFFSETGAMERENDERER = GameAddress(0x143FFDFD0);
 static const DWORD64 OFFSETSKYBOX = GameAddress(0x143F08260);
 
 static const DWORD64 OFFSETUISETTINGS = GameAddress(0x143aebb80);
@@ -34,8 +34,8 @@ static const DWORD64 OFFSETUISETTINGS = GameAddress(0x143aebb80);
 ///////////////////////////////////
 
 static const DWORD64 OFFSETCAMERA = GameAddress(0x146FD3E90);
-static const DWORD64 OFFSETEARLYVIEW = GameAddress(0x147C4DFEE);
-static const DWORD64 OFFSETMAKEPROJECTION = GameAddress(0x147C3BE10);
+static const DWORD64 OFFSETEARLYVIEW = GameAddress(0x1414E91DE);
+static const DWORD64 OFFSETMAKEPROJECTION = GameAddress(0x1414D9630);
 static const DWORD64 OFFSETBUILDVIEWS = GameAddress(0x147c4e1a4);
 static const DWORD64 OFFSETRESIZESCREEN = GameAddress(0x147d94769);
 static const DWORD64 OFFSETPOSE = GameAddress(0x142150910);

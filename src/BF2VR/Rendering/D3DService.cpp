@@ -1,3 +1,5 @@
+#include <thread>
+#include <chrono>
 #include <QuestGamepad.h>
 #include <VrOptions.h>
 #include <ActionsService.h>
@@ -775,9 +777,24 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
     return result;
 }
 int D3DService::CaptureResources() {
-    pDevice = DXRenderer::getDevice(); pContext = DXRenderer::getContext();
-    gameWindow = FindWindowW(L"Frostbite", L"STAR WARS Battlefront II");
-    if (!pDevice || !pContext || !gameWindow) { Logging::Log("[D3D11] Game device/window unavailable; use DX11 and wait for the menu"); return -1; }
+    // Injection can precede Frostbite's DX11 renderer/window initialization.
+    // Give it a bounded interval to appear instead of disabling the mod on the first miss.
+    constexpr unsigned attempts=100;
+    for(unsigned attempt=0;attempt<attempts;++attempt) {
+        pDevice=DXRenderer::getDevice();
+        pContext=DXRenderer::getContext();
+        gameWindow=FindWindowW(L"Frostbite",L"STAR WARS Battlefront II");
+        if(pDevice && pContext && gameWindow)break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if(!pDevice || !pContext || !gameWindow) {
+        Logging::Log(std::format("[D3D11] Renderer lookup timed out: device={} context={} window={} root=0x{:X}",
+            pDevice!=nullptr,pContext!=nullptr,gameWindow!=nullptr,
+            IsReadable(reinterpret_cast<void*>(OFFSETDXRENDERER),sizeof(uintptr_t))?
+                *reinterpret_cast<uintptr_t*>(OFFSETDXRENDERER):0));
+        return -1;
+    }
+    Logging::Log("[D3D11] Game renderer, device, context and window found");
     DxgiProbe probe;
     const HRESULT hr = probe.Create(pDevice);
     if (FAILED(hr)) { Logging::Log("[D3D11] DXGI method probe failed", static_cast<int>(hr)); return -1; }

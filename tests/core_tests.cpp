@@ -12,6 +12,19 @@
 void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 int main() {
     try {
+        BF2VR::QuestWalk walk;
+        walk.Update(true,-.7f,.8f);require(walk.x==-1 && walk.y==1,"diagonal walking");
+        walk.Update(true,-.28f,.12f);require(walk.x==-1 && !walk.y,"stick hysteresis");
+        walk.Update(false,1,1);require(!walk.x && !walk.y,"release walk on focus loss");
+        BF2VR::QuestAbilities ab;
+        require(!ab.Update(true,false,false,0) && !ab.Update(true,true,false,1) &&
+            ab.Update(true,true,true,50)==3 && !ab.Update(true,false,true,90),"middle ability only");
+        require(!ab.Update(true,false,false,100) && !ab.Update(true,true,false,111) &&
+            ab.Update(true,false,false,125)==1,"short left tap");
+        require(!ab.Update(true,false,true,150) && ab.Update(true,false,true,230)==2 &&
+            !ab.Update(true,false,true,350),"right hold only once");
+        ab.Update(false,false,false,400);
+        require(!ab.Update(true,true,true,430),"no ability on menu exit");
         BF2VR::FrameCycle cycle;
         for (int frame = 0; frame < 100; ++frame) {
             require(cycle.eye == 0 && !cycle.begun, "pair starts at left");
@@ -175,6 +188,32 @@ int main() {
         pointer.Reset();
         sample=pointer.Update({0,0,1,0},true,.25f);
         require(sample && !sample->click,"tracking loss disarms a held trigger");
+        BF2VR::QuestSprint sprint;
+        sprint.Update(true,false,false,0);
+        require(!sprint.Update(true,true,false,10) && !sprint.Update(true,false,true,30) &&
+                sprint.Update(true,false,true,65) && sprint.Update(true,false,true,210),"sprint stays held past the old pulse");
+        require(!sprint.Update(true,true,true,220) && !sprint.Update(true,true,true,300),"second click stops sprint");
+        sprint.Update(true,false,false,310);
+        sprint.Update(true,true,false,320);
+        sprint.Update(true,false,true,630);
+        require(!sprint.Update(true,false,true,700),"stale sprint expires");
+        sprint.Update(true,true,false,800);
+        sprint.Update(false,false,false,810);
+        sprint.Update(true,true,true,820);
+        require(!sprint.Update(true,true,true,880),"focus loss cancels pending sprint");
+        sprint.Update(true,false,true,900);
+        require(sprint.Update(true,true,true,920) && sprint.Update(true,false,true,3000) &&
+                !sprint.Update(true,false,false,3100),"stick release ends sustained sprint");
+        require(!sprint.Update(true,false,true,3200) && !sprint.Update(true,false,true,3300) &&
+                sprint.Update(true,true,true,3400) && !sprint.Update(false,true,true,3500),
+                "moving again requires a fresh click and focus loss releases Shift");
+        BF2VR::QuestMouseLook filtered;
+        for(int i=0;i<90;++i) {
+            auto turn=filtered.Update(true,i<45?.9f:-.9f,.14f,.012f,1500.f);
+            require(turn.y==0 && turn.x!=0,"minor vertical drift suppressed in both directions");
+        }
+        auto diagonal=filtered.Update(true,.65f,.65f,.02f,1500.f);
+        require(diagonal.x>0 && diagonal.y<0,"intentional diagonal aiming retained");
         BF2VR::QuestMouseLook mouseLook;
         auto delta=mouseLook.Update(true,1.f,0.f,.01f,700.f);
         require(delta.x==7 && delta.y==0,"right stick X turns toward the stick");
