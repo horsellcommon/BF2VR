@@ -22,6 +22,7 @@
 #include <Runtime.h>
 #include <Timing.h>
 #include <CameraAnchor.h>
+#include <VisualOverrides.h>
 #include <AimProjection.h>
 #include <unordered_map>
 #include <intrin.h>
@@ -29,10 +30,37 @@
 
 namespace BF2VR {
 namespace {
-struct WorldSnapshot { float aa; bool reflection, motion, sky; char outdoor; };
-struct PostSnapshot { bool raytrace, lens; int32_t dof; float blur; };
-std::unordered_map<WorldRenderSettings*, WorldSnapshot> worldSnapshots;
-std::unordered_map<GlobalPostProcessSettings*, PostSnapshot> postSnapshots;
+TaaOverride taa;
+// Verify the cached world settings pointer against the engine registry.
+uintptr_t ReadWord(uintptr_t addr) {
+    return IsReadable(reinterpret_cast<void*>(addr),8) ? *reinterpret_cast<const uintptr_t*>(addr) : 0;
+}
+template<class T> T* SettingsObject(uintptr_t type,uintptr_t vtable) {
+    auto registry=ReadWord(GameAddress(0x143d13950));
+    if(!registry || !IsReadable(reinterpret_cast<void*>(registry),0xb4))return nullptr;
+    auto buckets=ReadWord(registry+0xa8);
+    auto count=*reinterpret_cast<const uint32_t*>(registry+0xb0);
+    if(!buckets || !count || count>65536)return nullptr;
+    auto node=ReadWord(buckets+8*(type%count));
+    for(int i=0;node && i<32;++i,node=ReadWord(node+16)) {
+        if(ReadWord(node)!=type)continue;
+        auto address=ReadWord(node+8);
+        MEMORY_BASIC_INFORMATION page{};
+        if(!address || address%8 || !VirtualQuery(reinterpret_cast<void*>(address),&page,sizeof(page)) ||
+            page.State!=MEM_COMMIT || page.Protect!=PAGE_READWRITE ||
+            reinterpret_cast<uintptr_t>(page.BaseAddress)+page.RegionSize-address<sizeof(T) ||
+            ReadWord(address)!=vtable || ReadWord(node+8)!=address)return nullptr;
+        return reinterpret_cast<T*>(address);
+    }
+    return nullptr;
+}
+void UpdateTaa(bool enable) {
+    if(!enable && !taa.owner)return;
+    auto* world=SettingsObject<WorldRenderSettings>(GameAddress(0x144552f10),GameAddress(0x143013a68));
+    const bool applied=taa.Update(world==WorldRenderSettings::GetInstance()?world:nullptr,enable);
+    if(Runtime::visualEnabled.exchange(applied)!=applied)
+        Logging::Log(applied?"[VISUAL] TAA rejection factor 1.0 active":"[VISUAL] TAA override inactive");
+}
 std::unordered_map<GameRenderSettings*, float> fovSnapshots;
 float appliedFov=Runtime::defaultCameraFov;
 struct ViewSnapshot { float aspect, width, height; };
@@ -121,41 +149,7 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     }
     }
 
-    if (Runtime::visualEnabled) {
-    // Disable TAA and local reflections
-    WorldRenderSettings* worldRenderSettings = WorldRenderSettings::GetInstance();
-    if (isValidPtr(worldRenderSettings)) {
-        worldSnapshots.try_emplace(worldRenderSettings, WorldSnapshot{worldRenderSettings->aaDisocclusionFactor,
-            worldRenderSettings->localReflectionEnable, worldRenderSettings->motionBlurEnable,
-            worldRenderSettings->skyLightingEnable, worldRenderSettings->outdoorLightEnable});
-        if (worldRenderSettings->aaDisocclusionFactor != 1.f) {
-            worldRenderSettings->aaDisocclusionFactor = 1.f;
-        }
-        if (worldRenderSettings->localReflectionEnable) {
-            worldRenderSettings->localReflectionEnable = false;
-        }
-        if (worldRenderSettings->motionBlurEnable) {
-            worldRenderSettings->motionBlurEnable = false;
-        }
-        if (worldRenderSettings->skyLightingEnable) {
-            worldRenderSettings->skyLightingEnable = false;
-        }
-        if (worldRenderSettings->outdoorLightEnable) {
-            worldRenderSettings->outdoorLightEnable = false;
-        }
-    }
-
-    // Set post options for the user
-    if (isValidPtr(postSettings)) {
-        postSnapshots.try_emplace(postSettings, PostSnapshot{postSettings->ScreenSpaceRaytraceEnable,
-            postSettings->LensDistortionAllowed, postSettings->forceDofEnable, postSettings->forceDofBlurFactor});
-        postSettings->ScreenSpaceRaytraceEnable = false;
-        postSettings->LensDistortionAllowed = false;
-        postSettings->forceDofEnable = true;
-        postSettings->forceDofBlurFactor = 0.f;
-    }
-
-    }
+    UpdateTaa(Runtime::cameraEnabled && !Runtime::desktopAuditOnly);
 
     if (!Runtime::poseEnabled || Runtime::followCharacterCamera) return toReturn;
     // Invalid or lost hand tracking must never drive the aimer.
@@ -376,7 +370,7 @@ int BF2Service::Initialize() {
     Logging::Log("[BF2] Native game viewport retained; XR dimensions used only for destination textures");
 
     // No verified post-processing or gamepad callbacks on this build.
-    Logging::Log("[BF2] Native visuals retained. Quest uses keyboard and mouse bindings.");
+    Logging::Log("[BF2] VR TAA rejection enabled. Quest uses keyboard and mouse bindings.");
     return 0;
 }
 
@@ -391,20 +385,8 @@ void BF2Service::RestoreVisualSettings() {
     viewSnapshots.clear();
     // Keep pass-through hooks alive: callbacks may have entered before disable.
     for (const auto& [settings, original] : fovSnapshots) if (isValidPtr(GameRenderer::GetInstance()) && GameRenderer::GetInstance()->gameRenderSettings == settings && isValidPtr(settings) && settings->forceFov==appliedFov) settings->forceFov = original;
-    for (const auto& [settings, original] : worldSnapshots) if (WorldRenderSettings::GetInstance() == settings && isValidPtr(settings)) {
-        settings->aaDisocclusionFactor = original.aa;
-        settings->localReflectionEnable = original.reflection;
-        settings->motionBlurEnable = original.motion;
-        settings->skyLightingEnable = original.sky;
-        settings->outdoorLightEnable = original.outdoor;
-    }
-    for (const auto& [settings, original] : postSnapshots) if (postSettings == settings && isValidPtr(settings)) {
-        settings->ScreenSpaceRaytraceEnable = original.raytrace;
-        settings->LensDistortionAllowed = original.lens;
-        settings->forceDofEnable = original.dof;
-        settings->forceDofBlurFactor = original.blur;
-    }
-    worldSnapshots.clear(); postSnapshots.clear(); fovSnapshots.clear(); postSettings = nullptr;
+    UpdateTaa(false);
+    fovSnapshots.clear();
     auto* renderer = GameRenderer::GetInstance();
     if (isValidPtr(renderer) && isValidPtr(renderer->renderView))
         *reinterpret_cast<uint32_t*>(reinterpret_cast<unsigned char*>(renderer->renderView) + 0xf0) |= 0x9u;

@@ -242,22 +242,19 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                                    "[STEREO] Completed eye images NORMAL; pose/FOV metadata unchanged");
             }
             const bool camera = GetFileAttributesW(captureOnlyFlag.c_str()) == INVALID_FILE_ATTRIBUTES;
-            constexpr bool visual=false;
             const bool pose = GetFileAttributesW((folder / L"NativePose.flag").c_str()) == INVALID_FILE_ATTRIBUTES;
             const bool projection = GetFileAttributesW((folder / L"NativeProjection.flag").c_str()) == INVALID_FILE_ATTRIBUTES;
             const bool culling = GetFileAttributesW((folder / L"NoForcedCulling.flag").c_str()) == INVALID_FILE_ATTRIBUTES;
-            if (camera != Runtime::cameraEnabled.load() || visual != Runtime::visualEnabled.load() ||
+            if (camera != Runtime::cameraEnabled.load() ||
                 pose != Runtime::poseEnabled.load() || projection != Runtime::projectionEnabled.load() || culling != Runtime::cullingEnabled.load()) {
                 std::lock_guard lock(Runtime::mutex);
                 BF2Service::RestoreVisualSettings();
                 Runtime::cameraEnabled = camera;
-                Runtime::visualEnabled = visual;
                 Runtime::poseEnabled = pose;
                 Runtime::projectionEnabled = projection;
                 Runtime::cullingEnabled = culling;
                 Logging::Log(!camera ? "[PERF] MODE=CAPTURE_ONLY; disregard mixed timing window" :
-                    visual ? "[PERF] MODE=VR_CAMERA; disregard mixed timing window" :
-                             "[PERF] MODE=CAMERA_ONLY; native visual settings; disregard mixed timing window");
+                    "[PERF] MODE=VR_CAMERA; disregard mixed timing window");
             }
             }
         }

@@ -22,7 +22,7 @@ inline DWORD64 GameAddress(DWORD64 preferred) { return reinterpret_cast<DWORD64>
 static const DWORD64 OFFSETGAMECONTEXT = GameAddress(0x143DD7948);
 static const DWORD64 OFFSETLOCALAIMER = GameAddress(0x14406E610);
 
-static const DWORD64 OFFSETWORLDRENDERSETTINGS = GameAddress(0x143D7B068);
+static const DWORD64 OFFSETWORLDRENDERSETTINGS = GameAddress(0x143D7D068);
 static const DWORD64 OFFSETDXRENDERER = GameAddress(0x14405B778);
 static const DWORD64 OFFSETGAMERENDERER = GameAddress(0x143FFDFD0);
 static const DWORD64 OFFSETSKYBOX = GameAddress(0x143F08260);

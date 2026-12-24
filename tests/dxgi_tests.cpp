@@ -1,4 +1,5 @@
 #include <VrOptions.h>
+#include <VisualOverrides.h>
 #include <BF2Service.h>
 #include <Runtime.h>
 #include <fstream>
@@ -108,6 +109,20 @@ int main() {
         require(observedMouse==originalMouse,"disabled menu mapping passes native mouse message unchanged");
         POINT cursor{0x7fffffff,0x7fffffff};
         require(GetCursorPos(&cursor) && cursor.x!=0x7fffffff && cursor.y!=0x7fffffff,"cursor hook preserves native BOOL and POINT output");
+        WorldRenderSettings world{};
+        world.aaDisocclusionFactor=.25f;
+        world.localReflectionEnable=world.motionBlurEnable=true;
+        BF2VR::TaaOverride taa;
+        require(taa.Update(&world,true) && world.aaDisocclusionFactor==1.f &&
+            world.localReflectionEnable && world.motionBlurEnable,"TAA only");
+        taa.Update(&world,true);
+        taa.Update(nullptr,false);
+        taa.Update(&world,false);
+        require(world.aaDisocclusionFactor==.25f,"restore original factor after repeated frames");
+        taa.Update(&world,true);
+        world.aaDisocclusionFactor=.5f;
+        taa.Update(&world,false);
+        require(world.aaDisocclusionFactor==.5f,"respect external setting change");
         using BF2VR::VrOptions;
         using BF2VR::Runtime;
         const auto dir=std::filesystem::temp_directory_path()/("bf2vr-settings-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
@@ -133,6 +148,7 @@ int main() {
         }
         require(key('R') && !VrOptions::Update() && !recentered,"R ignores recenter action");
         key(VK_RETURN);VrOptions::Update();require(recentered,"Enter still recenters");
+        require(!key(VK_TAB),"no experimental effects page");
         key(VK_F7);require(!key('R'),"R released to gameplay");
         VrOptions::Shutdown();Runtime::enabled=false;
         for(auto name:names)if(name)std::filesystem::remove(dir/name);

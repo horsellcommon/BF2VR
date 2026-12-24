@@ -20,7 +20,7 @@ struct Runtime {
     static inline std::atomic<float> hudTestAimX{0.f},hudTestAimY{0.f};
     static inline std::atomic_bool desktopAuditOnly = false;
     static inline std::atomic_bool cameraEnabled = true;
-    static inline std::atomic_bool visualEnabled = true;
+    static inline std::atomic_bool visualEnabled = false;
     static inline std::atomic_bool poseEnabled = true;
     static inline std::atomic_bool projectionEnabled = true;
     static inline std::atomic_bool cullingEnabled = true;

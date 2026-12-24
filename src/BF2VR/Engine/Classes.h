@@ -205,14 +205,14 @@ class WorldRenderSettings {
     char pad_0380[394];  // 0x0380
     bool specularLightingEnable;  // 0x050A
     char pad_050B[5];  // 0x050B
-    char outdoorLightEnable;
+    bool outdoorLightEnable;
     char pad_0511[8];  // 0x0511
     bool csLightTileCsPathEnable;  // 0x0159
     char pad_051A[89];  // 0x051A
     bool localReflectionEnable;  // 0x0573
 
     static WorldRenderSettings* GetInstance() {
-        return *reinterpret_cast<WorldRenderSettings**>(OFFSETWORLDRENDERSETTINGS);
+        return ReadPointer<WorldRenderSettings>(OFFSETWORLDRENDERSETTINGS);
     }
 };
 
@@ -256,9 +256,10 @@ class GlobalPostProcessSettings {
     bool ScreenSpaceRaytraceFullresEnable;  //  0x024D
     bool ScreenSpaceRaytraceCameraCutEnable;  //  0x024E
     bool ScreenSpaceRaytraceAsyncComputeEnable;  //  0x024F
+    char pad_0250[15];
     bool ChromaticAberrationAllowed;  // 0x25f
     bool LensDistortionAllowed;  // 0x260
-    char pad_0261[3554];  // 0x0261
+    char pad_0261[15];  // 0x0261
 };
 
 class UISettings {

@@ -37,7 +37,7 @@ class BF2Service {
     static inline bool inGame = false;
 
  private:
-    static inline GlobalPostProcessSettings* postSettings;
+
 
     static inline SafetyHookMid earlyViewHook;
     static inline SafetyHookInline projectionHook;
@@ -49,7 +49,7 @@ class BF2Service {
 
     static inline SafetyHookMid resizeScreenHook;
 
-    static inline SafetyHookMid postHook;
+
 
     static inline SafetyHookMid gamepadHook;
     static void GamepadUpdate(GamepadState* state);
