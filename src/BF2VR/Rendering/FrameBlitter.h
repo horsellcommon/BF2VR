@@ -122,7 +122,7 @@ float4 PS(Vertex input):SV_Target {
         eyeSharpness=amount;
         return S_OK;
     }
-    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr) {
+    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,bool centreHalf=false) {
         if (!context || !output) return E_INVALIDARG;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
@@ -157,6 +157,10 @@ float4 PS(Vertex input):SV_Target {
         context->OMSetDepthStencilState(nullptr, 0);
         context->RSSetState(nullptr);
         D3D11_VIEWPORT viewport{0,0,static_cast<float>(outputWidth),static_cast<float>(outputHeight),0,1};
+        if(centreHalf) {
+            viewport.TopLeftX=-.5f*viewport.Width;
+            viewport.Width*=2.f;
+        }
         context->RSSetViewports(1, &viewport);
         context->IASetInputLayout(nullptr); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertex.Get(), nullptr, 0); context->PSSetShader(pixel.Get(), nullptr, 0);

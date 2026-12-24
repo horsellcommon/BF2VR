@@ -1,4 +1,4 @@
-# BF2VR Improved 0.3.2
+# BF2VR Improved 0.4.0
 
 An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. *If you use this mod online then you risk a ban.*
 
@@ -8,7 +8,13 @@ An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade
 
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
-Keep the extracted mod files together in their own folder. Start your OpenXR runtime and enter an offline match. Face forward, run `Loader.exe`, and press Enter at its prompt. Press End to disable the mod. Restart Battlefront before loading the DLL again.
+1. Extract `BF2VR-0.4.0-win64.zip` into a fresh folder. Keep all the extracted files together.
+
+2. Start your OpenXR runtime and enter an offline match.
+
+3. Face forward for calibration, run `Loader.exe` and press Enter when prompted.
+
+**To finish playing, close Battlefront normally.** Pressing End to disable VR can freeze the frame as the original window size returns. Restart Battlefront before loading the mod again.
 
 ## Quest controller mappings
 
@@ -20,6 +26,7 @@ Quest controls use the game’s default keyboard and mouse bindings. If you’ve
 | Right stick | Look |
 | Left trigger | Aim / zoom |
 | Right trigger | Fire in gameplay / click in Battlefront menus |
+| Both triggers together | Vent / reload |
 | Right A | Jump |
 | Right B | Crouch |
 | Left X | Left ability |
@@ -31,19 +38,15 @@ Quest controls use the game’s default keyboard and mouse bindings. If you’ve
 
 ## F7 options overlay
 
-Press F7 to open or close the overlay during gameplay. Use Up/Down to select, Left/Right arrow keys to change a value, and Enter to select. **Some** of these settings are defunct or will become defunct as the project matures and will be removed in a future release.
+Press **F7** to open or close the overlay, use the arrow keys to highlight and change a setting. Press **R** to reset just the highlighted setting to its default.
 
-Camera FOV defaults at 105°. You can adjust it during play if you happen to see a black strip at the edge of your view.
+If the world looks too narrow, increase the horizontal scale, and if you see a black strip at the edge of your view, try adjusting camera FOV.
 
-You can adjust world units per metre, menu size, gameplay HUD size, projection render scale (Absolutely useless.), sharpening, and crosshair/marker anchoring.
+## Known issues
 
-## Known Issues
+- **‘END’ can freeze the frame** when the game window returns to its original size.
 
-- Headset image looks absolutely terrible at the moment.
-
-- Unable to vent weapon using controllers.
-
-- Objective and player HUD markers may stray from their fixed position temporarily during gameplay.
+- Objective and player markers may become temporarily offset during gameplay.
 
 ## Troubleshooting and removal
 
@@ -51,7 +54,7 @@ The local log is in `Documents/BF2VR/BF2VR.txt`. The loader injects a DLL into t
 
 ## Source and validation
 
-The corresponding source and pinned dependencies are in `BF2VR-0.3.2-source.zip`.
+The corresponding source and pinned dependencies are in `BF2VR-0.4.0-source.zip`.
 
 ## Credits
 

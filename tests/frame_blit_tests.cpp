@@ -41,7 +41,7 @@ int main() {
         require(!startup.Confirm(10) && !startup.Confirm(10) && startup.Confirm(10), "startup requires three complete frames");
         require(!startup.Confirm(0) && !startup.Confirm(10) && !startup.Confirm(10), "ambiguous or missing UI resets confirmation");
         require(!startup.Confirm(20) && !startup.Confirm(20) && startup.Confirm(20), "replacement target must independently settle");
-        for(double factor:{.25,.5,.75,1.0}) {
+        for(double factor:{.25,.375,.4,.5,.75,1.0}) {
             const double nativeX=720,nativeY=610,width=3440,height=1440;
             BF2VR::MenuPoint display{width*.5+factor*(nativeX-width*.5),height*.5+factor*(nativeY-height*.5)};
             const auto source=BF2VR::MenuPointToNative(display,width,height,factor);
@@ -88,6 +88,12 @@ int main() {
             require(diagnostic.rgb[red]==255 && diagnostic.rgb[red+1]==0 && diagnostic.rgb[red+2]==0 &&
                     diagnostic.rgb[green]==0 && diagnostic.rgb[green+1]==255 && diagnostic.rgb[green+2]==0 && diagnostic.alpha[8*32+4]==255 && diagnostic.alpha[8*32+27]==255,
                     "diagnostic preserves pixel colours and row pitches");
+            const auto originalRed=diagnostic.rgb[(8*32+15)*3];
+            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1.f,nullptr,true)) &&
+                SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),diagnostic)) &&
+                diagnostic.rgb[(8*32+15)*3]<originalRed && diagnostic.rgb[red]==255 && diagnostic.rgb[green+1]==255,
+                "centre crop spreads the central transition over twice the pixels");
+            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16)), "restore full width");
             const auto audit=BF2VR::SnapshotDraw(context.Get(),1,6,2);
             require(audit.kind==1 && audit.count==6 && audit.instances==2 && audit.width==32 && audit.height==16 &&
                     audit.viewport.TopLeftX==1 && audit.viewport.TopLeftY==2 && audit.viewport.Width==3 && audit.viewport.Height==4,

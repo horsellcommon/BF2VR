@@ -18,9 +18,10 @@ namespace {
 HWND window=nullptr;std::atomic<WNDPROC> previous{nullptr};bool unicode=true;
 SafetyHookInline cursorHook;
 std::atomic_bool ready=false,enabled=false,visual=false;
-std::atomic<float> scale{.5f};
+std::atomic<float> scale{Runtime::defaultMenuScale};
 std::atomic_uint64_t cursorReads=0,mouseMessages=0,mapped=0;
 QuestPointer questPointer;
+MenuPointerOwner pointerOwner;
 POINT lastPointer{};
 bool pointerDown=false;
 void ReleaseQuestClick() {
@@ -71,7 +72,9 @@ QuestWalk walk;
 QuestAbilities abilities;
 QuestSprint sprintPress;
 QuestPress crouchPress,jumpPress;
-QuestHold fireHold;
+QuestTriggers triggers;
+QuestKey reloadKey('R',"Vent/reload");
+void SetQuestAim(bool aim);
 bool firing=false;
 
 void UpdateQuestGameplay(bool active) {
@@ -94,8 +97,13 @@ void UpdateQuestGameplay(bool active) {
         x.isActive && x.currentState,y.isActive && y.currentState,GetTickCount64());
     leftAbility.Update(active,action==1);rightAbility.Update(active,action==2);
     middleAbility.Update(active,action==3);
-    const auto& trigger=ActionsService::triggerValue[1];
-    const bool fire=fireHold.Update(active && trigger.isActive,trigger.currentState>(firing?.35f:.55f));
+    const auto& left=ActionsService::triggerValue[0];
+    const auto& right=ActionsService::triggerValue[1];
+    const auto input=triggers.Update(active && (left.isActive || right.isActive),
+        left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f,GetTickCount64());
+    reloadKey.Update(active && left.isActive && right.isActive,input.reload);
+    SetQuestAim(input.aim);
+    const bool fire=input.fire;
     if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
         INPUT event{};event.type=INPUT_MOUSE;
         event.mi.dwFlags=fire?MOUSEEVENTF_LEFTDOWN:MOUSEEVENTF_LEFTUP;
@@ -117,11 +125,8 @@ void UpdateQuestMenuAndAim() {
     const auto& grip=ActionsService::gripValue[0];
     const bool pause=pausePress.Update(active && grip.isActive,grip.currentState>.8f);
     CURSORINFO cursor{sizeof(CURSORINFO)};
-    const auto& trigger=ActionsService::triggerValue[0];
     const bool gameplay=active && GetCursorInfo(&cursor) && !(cursor.flags&CURSOR_SHOWING);
-    const bool aim=gameplay && !pause && trigger.isActive && trigger.currentState>(aimDown?.4f:.55f);
     UpdateQuestGameplay(gameplay && !pause);
-    SetQuestAim(aim);
     pauseKey.Update(active,pause);
     const auto& rightClick=ActionsService::stickClick[1];
     const bool perspective=perspectiveHold.Update(gameplay && !pause && rightClick.isActive,
@@ -192,11 +197,10 @@ void MenuInput::Initialize(HWND h) {
 void MenuInput::Shutdown() {
 #ifndef BF2VR_MENU_INPUT_TEST
     UpdateQuestGameplay(false);
-    SetQuestAim(false);
     pauseKey.Update(false,false);perspectiveKey.Hold(false);
     pausePress.Update(false,false);perspectiveHold.Update(false,false);
 #endif
-    ReleaseQuestClick();questPointer.Reset();
+    ReleaseQuestClick();questPointer.Reset();pointerOwner.Reset();
     enabled=false;visual=false;ready=false;
     if(window && previous && IsWindow(window) && GetWindowLongPtrW(window,GWLP_WNDPROC)==reinterpret_cast<LONG_PTR>(WindowProcedure))
         SetWindowLongPtrW(window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(previous.load()));
@@ -216,21 +220,32 @@ void MenuInput::UpdateQuestPointer() {
     const bool down=trigger.isActive && trigger.currentState>.7f;
     const bool active=ready && VisibleGameCursor() && !VrOptions::IsVisible() &&
         OpenXRService::xrFocused && ActionsService::handValid[1];
-    if(!active) {ReleaseQuestClick();questPointer.Reset();lastPointer={-1,-1};return;}
+    if(!active) {ReleaseQuestClick();questPointer.Reset();pointerOwner.Reset();lastPointer={-1,-1};return;}
 
     XrView view{XR_TYPE_VIEW};
     view.pose=ActionsService::handLocations[1].pose;
     const auto hand=fromOpenXR(view);
-    if(!ValidRigid(hand)) {ReleaseQuestClick();questPointer.Reset();lastPointer={-1,-1};return;}
+    if(!ValidRigid(hand)) {ReleaseQuestClick();questPointer.Reset();pointerOwner.Reset();lastPointer={-1,-1};return;}
     const auto pointer=questPointer.Update(hand.z,down,scale.load());
-    if(!pointer)return;
+    POINT physical{};
+    if(!pointer || !cursorHook.unsafe_call<BOOL>(&physical)) {
+        ReleaseQuestClick();pointerOwner.Reset();return;
+    }
+    const bool mouseButton=((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON)|
+                             GetAsyncKeyState(VK_MBUTTON)) & 0x8000)!=0;
+    if(!pointerOwner.Update(physical.x,physical.y,hand.z,pointer->click,mouseButton,GetTickCount64())) {
+        ReleaseQuestClick();lastPointer={-1,-1};return;
+    }
     RECT client{};
     if(!GetClientRect(window,&client) || client.right<=0 || client.bottom<=0)return;
     POINT local{static_cast<LONG>(pointer->x*client.right),static_cast<LONG>(pointer->y*client.bottom)};
     POINT screen=local;
     if(!ClientToScreen(window,&screen) || GetForegroundWindow()!=window)return;
     const bool moved=local.x!=lastPointer.x || local.y!=lastPointer.y;
-    if(moved && !SetCursorPos(screen.x,screen.y)) {ReleaseQuestClick();return;}
+    if(moved) {
+        if(!SetCursorPos(screen.x,screen.y)) {ReleaseQuestClick();pointerOwner.Reset();return;}
+        pointerOwner.Expect(screen.x,screen.y);
+    }
     lastPointer=local;
     if(pointer->click && !pointerDown)
         pointerDown=PostMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(lastPointer.x,lastPointer.y))!=FALSE;

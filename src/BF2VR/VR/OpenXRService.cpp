@@ -19,6 +19,7 @@
 #include <Types.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include <string>
 #include <format>
@@ -245,6 +246,15 @@ bool OpenXRService::PrepareDraw() {
             (state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
         if (xrFocused) ActionsService::SyncActions(); else ActionsService::ResetInput();
         if (!shouldRender || !poseValid) { EndFrame(false); return false; }
+        // Preserve the actual tracking centre and both swapchains. Change only
+        // the rendered eye and its matching submission pose for a complete pair.
+        static bool repeating=false;
+        const bool requested=Runtime::repeatLeftView.load();
+        if(requested!=repeating) {
+            repeating=requested;
+            Logging::Log(repeating ? "[HISTORY] Repeating left view" : "[HISTORY] Stereo restored");
+        }
+        repeatPair=repeating;
         if (!Acquire(2)) { xrExiting = true; return false; }
         const float transparent[4]{};
         D3DService::pContext->ClearRenderTargetView(UITarget(), transparent);
@@ -272,9 +282,26 @@ bool OpenXRService::PrepareDraw() {
     if (!cycle.acquired) {
         if (!Acquire(cycle.eye)) { xrExiting = true; return false; }
         cycle.acquired = true;
+        if(cycle.eye==0) {
+            const bool source=Runtime::sourceTest && !repeatPair && Runtime::nativeSubmissionFov &&
+                !Runtime::swapCapturedEyes && Runtime::cameraEnabled && Runtime::projectionEnabled;
+            if(source!=sourcePair) Logging::Log(source ? "[SOURCE] Trial started" : "[SOURCE] Baseline restored");
+            sourcePair=source;
+            bool focus=Runtime::focusCopy && !sourcePair && !repeatPair && Runtime::nativeSubmissionFov &&
+                !Runtime::swapCapturedEyes && swapchainWidth<=16000;
+            // Require spare horizontal coverage on the previous pair before cropping.
+            for(int i=0;i<2 && focus;++i) {
+                const auto& f=nativeFovs[i];
+                const float l=std::tan(f.angleLeft),r=std::tan(f.angleRight);
+                focus=nativeFovValid[i] && .75f*l+.25f*r < std::tan(views[i].fov.angleLeft)-.04f &&
+                    .25f*l+.75f*r > std::tan(views[i].fov.angleRight)+.04f;
+            }
+            if(focus!=focusPair) Logging::Log(focus ? "[COPY] Centre half active" : "[COPY] Full width restored");
+            focusPair=focus;
+        }
         nativeFovValid[cycle.eye]=false;
         auto& projection = projectionViews[cycle.eye]; projection = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
-        projection.pose = views[cycle.eye].pose; projection.fov = views[cycle.eye].fov;
+        projection.pose = views[repeatPair ? 0 : cycle.eye].pose; projection.fov = views[repeatPair ? 0 : cycle.eye].fov;
         projection.subImage.swapchain = swapchains[cycle.eye];
         projection.subImage.imageRect.extent = {swapchainWidth, swapchainHeight};
         UpdatePose();
@@ -288,13 +315,13 @@ void OpenXRService::RecordNativeFov(const XrFovf& fov) {
 void OpenXRService::UpdatePose() {
     if (!poseValid) return;
     ++poseRevision;
-    BF2Service::viewMatrix = fromOpenXR(views[cycle.eye]);
+    BF2Service::viewMatrix = fromOpenXR(views[repeatPair ? 0 : cycle.eye]);
     XrView center=views[0];
     center.pose.position.x=(views[0].pose.position.x+views[1].pose.position.x)*.5f;
     center.pose.position.y=(views[0].pose.position.y+views[1].pose.position.y)*.5f;
     center.pose.position.z=(views[0].pose.position.z+views[1].pose.position.z)*.5f;
     BF2Service::headCenterMatrix=fromOpenXR(center);
-    auto fov = views[cycle.eye].fov;
+    auto fov = views[repeatPair ? 0 : cycle.eye].fov;
     BF2Service::projMatrix = fromFOV(fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown);
 }
 bool OpenXRService::FinishEye() {
@@ -311,11 +338,56 @@ bool OpenXRService::EndFrame(bool submit) {
     for (int i = 0; i < 3; ++i) if (!Release(i)) released = false;
     if (!released) { xrExiting = true; return false; }
     if (submit && Runtime::nativeSubmissionFov && nativeFovValid[0] && nativeFovValid[1]) {
-        for (int eye=0;eye<2;++eye) projectionViews[eye].fov=nativeFovs[eye];
+        // Apply one angular calibration to both completed images. The HUD is
+        // already composited, so its anchors follow the same image coordinates.
+        const float scale=Runtime::horizontalScale.load();
+        for (int eye=0;eye<2;++eye) {
+            auto& f=projectionViews[eye].fov;
+            f=nativeFovs[eye];
+            if(scale>1.f && scale<=1.30f && !sourcePair && !focusPair && !repeatPair) {
+                f.angleLeft=std::atan(scale*std::tan(f.angleLeft));
+                f.angleRight=std::atan(scale*std::tan(f.angleRight));
+            }
+        }
+        static float previousWidth=1.f;
+        if(previousWidth!=scale) {
+            previousWidth=scale;
+            Logging::Log(std::format("[WIDTH] Horizontal scale {:.3f}",scale));
+        }
+    }
+    if(submit && focusPair) {
+        // Map the middle half of the original ray interval to the whole texture.
+        // Apply even on metadata fallback so the copy and submitted rays agree.
+        for(auto& projection:projectionViews) {
+            auto& f=projection.fov;
+            const float l=std::tan(f.angleLeft),r=std::tan(f.angleRight);
+            f.angleLeft=std::atan(.75f*l+.25f*r);
+            f.angleRight=std::atan(.25f*l+.75f*r);
+        }
+    }
+    if(submit && Runtime::nativeSubmissionFov && nativeFovValid[0] && nativeFovValid[1]) {
         static auto lastFovLog=Timing::Clock::time_point{};
         if (Timing::Clock::now()-lastFovLog >= std::chrono::seconds(5)) {
             lastFovLog=Timing::Clock::now();
-            Logging::Log(std::format("[FOV_AUDIT] Native generator FOV submitted: left=[{:.4f},{:.4f},{:.4f},{:.4f}] right=[{:.4f},{:.4f},{:.4f},{:.4f}]",nativeFovs[0].angleLeft,nativeFovs[0].angleRight,nativeFovs[0].angleUp,nativeFovs[0].angleDown,nativeFovs[1].angleLeft,nativeFovs[1].angleRight,nativeFovs[1].angleUp,nativeFovs[1].angleDown));
+            // Compare the runtime viewing rectangle with the submitted one in
+            // tangent space. This excludes lens masks and compositor timewarp.
+            if (!repeatPair && !Runtime::swapCapturedEyes) {
+                for (int eye=0; eye<2; ++eye) {
+                    const auto& requested=views[eye].fov;
+                    const auto& sent=projectionViews[eye].fov;
+                    auto fraction=[](float a,float b,float c,float d) {
+                        const float span=std::tan(d)-std::tan(c);
+                        if (!(span>0.f)) return 0.f;
+                        return std::max(0.f,std::tan(std::min(b,d))-std::tan(std::max(a,c)))/span;
+                    };
+                    const float x=fraction(requested.angleLeft,requested.angleRight,sent.angleLeft,sent.angleRight);
+                    const float y=fraction(requested.angleDown,requested.angleUp,sent.angleDown,sent.angleUp);
+                    Logging::Log(std::format("[FOV_RECT] eye={} runtime=[{:.5f},{:.5f},{:.5f},{:.5f}] submitted_fraction={:.4f}x{:.4f} XR_rect={:.0f}x{:.0f}",
+                        eye,requested.angleLeft,requested.angleRight,requested.angleUp,requested.angleDown,
+                        x,y,x*swapchainWidth,y*swapchainHeight));
+                }
+            }
+            Logging::Log(std::format("[FOV_AUDIT] Native generator FOV before copy: left=[{:.4f},{:.4f},{:.4f},{:.4f}] right=[{:.4f},{:.4f},{:.4f},{:.4f}]",nativeFovs[0].angleLeft,nativeFovs[0].angleRight,nativeFovs[0].angleUp,nativeFovs[0].angleDown,nativeFovs[1].angleLeft,nativeFovs[1].angleRight,nativeFovs[1].angleUp,nativeFovs[1].angleDown));
         }
     }
     // Diagnostic only: swap the two completed images, preserving each eye's

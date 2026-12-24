@@ -239,6 +239,22 @@ static inline bool fovFromProjection(const Matrix4& matrix, XrFovf& fov) {
     return true;
 }
 
+// Narrow only a wide, centred gameplay projection. Keep the vertical
+// framing, depth and W terms. Cover both eye tangents with a small margin.
+static inline bool sourceTrial(const Matrix4& native, const Matrix4& eye, Matrix4& result) {
+    XrFovf original{},requested{};
+    if(!fovFromProjection(native,original) || !fovFromProjection(eye,requested) ||
+       std::abs(native.z.x)>.001f || std::abs(native.z.y)>.001f ||
+       original.angleUp<.85f || original.angleUp>1.01f) return false;
+    const float radius=std::fmax(std::abs(std::tan(requested.angleLeft)),std::abs(std::tan(requested.angleRight)));
+    if(!(radius>.5f && radius<2.f))return false;
+    const float halfWidth=std::fmax(radius*1.10f,0.55f/native.x.x);
+    if(halfWidth*native.x.x>.95f)return false;
+    result=native;
+    result.x.x=1.f/halfWidth;
+    return true;
+}
+
 // Converts quats to euler for the Aiming function
 static inline Vec3 eulerFromQuat(Vec4 q) {
     Vec3 v;

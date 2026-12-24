@@ -39,7 +39,7 @@ struct ViewSnapshot { float aspect, width, height; };
 std::unordered_map<RenderView*, ViewSnapshot> viewSnapshots;
 CameraAnchor cameraAnchor;
 RenderView* anchorOwner=nullptr;
-Matrix4 hudNative{},hudEye{},hudProjection{},hudSourceProjection{};bool hudCameraValid=false,hudProjectionValid=false;
+Matrix4 hudNative{},hudEye{},hudProjection{},hudSourceProjection{};bool hudCameraValid=false,hudProjectionValid=false,hudTrial=false;
 }
 
 RenderView* BF2Service::PrepareCamera(RenderView* a2) {
@@ -266,7 +266,7 @@ bool HasCurrentHudProjection() {
         BF2Service::projectionRevision == OpenXRService::poseRevision && hudCameraValid && hudProjectionValid;
 }
 const Matrix4& CurrentHudImageProjection() {
-    return HudImageProjection(hudSourceProjection, hudProjection, Runtime::nativeSubmissionFov);
+    return HudImageProjection(hudSourceProjection, hudProjection, Runtime::nativeSubmissionFov && !hudTrial);
 }
 }
 
@@ -304,9 +304,18 @@ Matrix4* BF2Service::ProjectionOverride(RenderView* view, Matrix4* output, void*
         view == renderer->renderView && isValidPtr(view) && output && result == output) {
         PrepareCamera(view);
         XrFovf nativeFov{};
-        if (fovFromProjection(*output,nativeFov)) OpenXRService::RecordNativeFov(nativeFov);
         hudSourceProjection=*output;
-        *output = withXrFov(*output, projMatrix);
+        Matrix4 trial{};
+        const bool testing=OpenXRService::sourcePair && sourceTrial(*output,projMatrix,trial);
+        const auto& submitted=testing ? trial : hudSourceProjection;
+        if (fovFromProjection(submitted,nativeFov)) OpenXRService::RecordNativeFov(nativeFov);
+        *output = testing ? trial : withXrFov(*output, projMatrix);
+        static bool previous=false;
+        if(previous!=testing) {
+            previous=testing;
+            Logging::Log(std::format("[SOURCE] active={} native horizontal scale={:.4f} returned={:.4f}",testing,hudSourceProjection.x.x,output->x.x));
+        }
+        hudTrial=testing;
         hudProjection=*output;hudProjectionValid=true;
         projectionRevision = OpenXRService::poseRevision;
         projectionEye = OpenXRService::RenderEye();

@@ -23,23 +23,22 @@
 #include <fstream>
 #include <format>
 #include <WorldScale.h>
+#include <SquareSource.h>
 #include <MenuInput.h>
 #include <VrOptions.h>
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
 namespace BF2VR {
 LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = nullptr;
-void RefreshWindowSize() {
-    HWND window = FindWindowW(L"Frostbite", L"STAR WARS Battlefront II");
-    RECT rect{};
-    if (!window || !GetWindowRect(window, &rect)) return;
-    int width = rect.right - rect.left, height = rect.bottom - rect.top;
-    if (width < 4 || height < 4) return;
-    const UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    SetWindowPos(window, nullptr, 0, 0, width - 1, height, flags);
-    SetWindowPos(window, nullptr, 0, 0, width, height, flags);
+void ReadHorizontalScale(const std::filesystem::path& folder) {
+    std::ifstream file(folder/L"HorizontalScale.txt");
+    float value;char extra;
+    if(!(file>>value) || file>>extra || !std::isfinite(value) || value<1.f || value>1.30f)
+        value=Runtime::defaultHorizontalScale;
+    Runtime::horizontalScale=value;
 }
 void Shutdown() {
+    if(squareSource.state!=SquareSource::Idle) squareSource.Restore(GetTickCount64());
     Runtime::enabled = false;
     std::lock_guard lock(Runtime::mutex);
     Logging::Log(Runtime::desktopAuditOnly ? "[CORE] Disabling desktop audit" : "[CORE] Disabling VR and restoring settings");
@@ -47,19 +46,11 @@ void Shutdown() {
     if(!Runtime::desktopAuditOnly) {
         OpenXRService::Uninitialize();
         BF2Service::Uninitialize();
-        RefreshWindowSize();
     }
     SetUnhandledExceptionFilter(previousFilter);
     CrashTrace::Stop();
     Logging::Log("[CORE] Mod disabled. Restart the game before loading again. DLL retained for callback safety.");
     FreeConsole();
-}
-void ReadProjectionScale(const std::filesystem::path& folder) {
-    std::ifstream file(folder/L"XRProjectionScale.txt");
-    float scale=1.f;
-    char trailing=0;
-    if(!(file>>scale) || (file>>trailing) || !std::isfinite(scale) || scale<1.f || scale>Runtime::maxXrProjectionScale)scale=1.f;
-    Runtime::xrProjectionScale=scale;
 }
 void ApplyHudScaleFile(const std::filesystem::path& folder) {
     std::ifstream file(folder/L"HudScale.txt");
@@ -84,16 +75,16 @@ DWORD WINAPI MainThread(void*) {
     previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
     Logging::Log("[CORE] BF2VR improved; offline Arcade only");
     CrashTrace::Start();
-    Logging::Log("[CORE] BF2VR 0.3.2");
+    Logging::Log("[CORE] BF2VR 0.4.0");
     Runtime::nativeSubmissionFov=true;
     Runtime::visualEnabled=false;
     wchar_t modulePath[32768]{};
     GetModuleFileNameW(pinned, modulePath, 32768);
     const auto folder = std::filesystem::path(modulePath).parent_path();
+    ReadHorizontalScale(folder);
     VrOptions::Initialize(folder);
     Runtime::desktopAuditOnly=GetFileAttributesW((folder/L"DesktopHudAudit.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     Runtime::hudAnchorsEnabled=GetFileAttributesW((folder/L"EnableHudAnchors.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
-    ReadProjectionScale(folder);
     Runtime::questInputTrace=GetFileAttributesW((folder/L"QuestInputTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     bool failed=false;
     if(!ValidateGameAddresses()) {
@@ -122,7 +113,7 @@ DWORD WINAPI MainThread(void*) {
             std::string shader{std::istreambuf_iterator<char>(shaderFile),{}};
             if(shader.empty() || shader.size()>65536)shader=R"(Texture2D image:register(t0);SamplerState linearClamp:register(s0);
 struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;};
-float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 0;return image.Sample(linearClamp,p);})";
+float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0;return image.Sample(linearClamp,p);})";
             D3DService::ConfigureStartupHud(shader);
         }
     }
@@ -133,12 +124,13 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
     std::string lastHudSelection;
     std::string lastScaleText;
     unsigned controlPoll = 0;
-    bool previousRunning = false;
+    bool requested=false;
+    const bool autoSquare=GetFileAttributesW((folder/L"KeepWindowSize.flag").c_str())==INVALID_FILE_ATTRIBUTES;
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
         const bool optionsChanged=VrOptions::Update();
         if (++controlPoll >= 50 || optionsChanged) {
             controlPoll = 0;
-            ReadProjectionScale(folder);
+            ReadHorizontalScale(folder);
             Runtime::questNativeLook=GetFileAttributesW((folder/L"QuestNativeLook.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
             float lookSpeed=Runtime::defaultQuestTurnSpeed;char lookTrailing=0;
             std::ifstream lookFile(folder/L"TurnSpeed.txt");
@@ -147,11 +139,6 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
                 lookSpeed<100.f || lookSpeed>2000.f)lookSpeed=Runtime::defaultQuestTurnSpeed;
             Runtime::questLookSpeed=lookSpeed;
             ApplyHudScaleFile(folder);
-            float sharpness=0.f;char extra=0;
-            std::ifstream sharpnessFile(folder/L"EyeSharpness.txt");
-            if(!(sharpnessFile>>sharpness) || (sharpnessFile>>extra) || !std::isfinite(sharpness) ||
-                sharpness<0.f || sharpness>.5f)sharpness=0.f;
-            Runtime::eyeSharpness=sharpness;
             const auto stopMarker=folder/L"StopMod.flag";
             if(GetFileAttributesW(stopMarker.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(stopMarker.c_str()))break;
             const bool anchors=GetFileAttributesW((folder/L"EnableHudAnchors.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
@@ -182,8 +169,8 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
             }
             const bool mapMenu=GetFileAttributesW((folder/L"DisableMenuInputMapping.flag").c_str())==INVALID_FILE_ATTRIBUTES &&
                 (!Runtime::desktopAuditOnly || GetFileAttributesW((folder/L"EnableMenuInputMapping.flag").c_str())!=INVALID_FILE_ATTRIBUTES);
-            float menuScale=.25f;std::ifstream menuFile(folder/L"MenuScale.txt");
-            if(menuFile && (!(menuFile>>menuScale)||!std::isfinite(menuScale)||menuScale<.25f||menuScale>1.f))menuScale=.25f;
+            float menuScale=Runtime::defaultMenuScale;std::ifstream menuFile(folder/L"MenuScale.txt");
+            if(menuFile && (!(menuFile>>menuScale)||!std::isfinite(menuScale)||menuScale<.25f||menuScale>1.f))menuScale=Runtime::defaultMenuScale;
             MenuInput::Configure(mapMenu,menuScale);MenuInput::Report();
             const bool hudEnable=GetFileAttributesW((folder/L"DisableHudTransform.flag").c_str())==INVALID_FILE_ATTRIBUTES &&
                 (!Runtime::desktopAuditOnly || GetFileAttributesW((folder/L"EnableHudTransform.flag").c_str())!=INVALID_FILE_ATTRIBUTES);
@@ -230,6 +217,18 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
                 Runtime::nativeSubmissionFov=nativeFov;
                 Logging::Log(nativeFov ? "[STEREO] Native-generator submission FOV comparison enabled" : "[STEREO] Headset submission FOV restored");
             }
+            // One-shot diagnostic. Restore stereo even if the operator disconnects.
+            static ULONGLONG repeatUntil=0;
+            const auto repeatFlag=folder/L"RepeatLeftView.flag";
+            if(GetFileAttributesW(repeatFlag.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(repeatFlag.c_str()))
+                repeatUntil=GetTickCount64()+15000;
+            Runtime::repeatLeftView=GetTickCount64()<repeatUntil;
+            static ULONGLONG sourceUntil=0;
+            const auto sourceFlag=folder/L"TestSource.flag";
+            if(GetFileAttributesW(sourceFlag.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(sourceFlag.c_str()))
+                sourceUntil=GetTickCount64()+15000;
+            Runtime::sourceTest=GetTickCount64()<sourceUntil;
+            Runtime::focusCopy=GetFileAttributesW((folder/L"FocusCopy.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
             const auto captureMarker=folder/L"CaptureStereo.flag";
             if (GetFileAttributesW(captureMarker.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(captureMarker.c_str())) {
                 std::lock_guard lock(Runtime::mutex);
@@ -265,7 +264,24 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.25+.5;if(any(p<0)||any(p>1))return 
         bool running = false;
         if(!Runtime::desktopAuditOnly) {
             { std::lock_guard lock(Runtime::mutex); if (OpenXRService::xrExiting) break; running = OpenXRService::xrRunning; }
-            if (running != previousRunning) { RefreshWindowSize(); previousRunning = running; }
+            const auto now=GetTickCount64();
+            if(!running)requested=false;
+            if(autoSquare && running && !requested && squareSource.windowed &&
+                squareSource.state==SquareSource::Idle && !IsIconic(D3DService::gameWindow)) {
+                requested=true;
+                Logging::Log(squareSource.Request(D3DService::gameWindow,now)
+                    ? "[SQUARE] Requested 2160x2160; waiting for engine and DXGI"
+                    : "[SQUARE] Keeping current game window dimensions");
+            }
+            static auto prior=SquareSource::Idle;
+            squareSource.Tick(running,now);
+            if(prior!=squareSource.state) {
+                prior=squareSource.state;
+                if(prior==SquareSource::Active) Logging::Log("[SQUARE] Verified engine and DXGI 2160x2160 for four frames");
+                if(prior==SquareSource::Restoring) Logging::Log("[SQUARE] Requesting original client dimensions");
+                if(prior==SquareSource::Idle) Logging::Log(squareSource.matches>=4 ?
+                    "[SQUARE] Client-sized rendering verified" : "[SQUARE] Restore unconfirmed; check video settings");
+            }
         }
         Sleep(20);
     }

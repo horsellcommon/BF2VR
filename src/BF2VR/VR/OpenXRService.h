@@ -26,6 +26,8 @@ class OpenXRService {
     static void HandleStates();
     static void UpdatePose();
     static void RecordNativeFov(const XrFovf& fov);
+    static inline bool focusPair=false;
+    static inline bool sourcePair=false;
     static int RenderEye() { return cycle.eye; }
     static inline uint64_t poseRevision = 0;
     static bool PrepareDraw();
@@ -57,6 +59,7 @@ class OpenXRService {
     static bool Acquire(int chain);
     static bool Release(int chain);
     static bool EndFrame(bool submit);
+    static inline bool repeatPair=false;
     static inline FrameCycle cycle;
     static inline std::array<XrFovf,2> nativeFovs{};
     static inline std::array<bool,2> nativeFovValid{};

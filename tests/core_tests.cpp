@@ -12,6 +12,47 @@
 void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 int main() {
     try {
+        {
+            const auto wide=fromFOV(-1.26f,1.26f,.9163f,-.9163f);
+            const auto left=fromFOV(-.94248f,.69813f,.76794f,-.95993f);
+            const auto right=fromFOV(-.69813f,.94248f,.76794f,-.95993f);
+            Matrix4 a{},b{};
+            require(sourceTrial(wide,left,a) && sourceTrial(wide,right,b) &&
+                a.x.x==b.x.x && a.x.x>wide.x.x*1.7f && a.y.y==wide.y.y &&
+                a.z.w==wide.z.w && a.o.z==wide.o.z,"source trial preserves depth and vertical FOV");
+            XrFovf f{};
+            require(fovFromProjection(a,f) && f.angleLeft<-.94248f && f.angleRight>.94248f &&
+                std::abs(f.angleUp-.9163f)<1e-5f,"trial covers both eyes");
+            require(!sourceTrial(left,right,b) && !sourceTrial(fromFOV(-.89f,.89f,.48f,-.48f),left,b),"skip asymmetric or startup view");
+        }
+        for(bool leftFirst:{true,false}) {
+            BF2VR::QuestTriggers triggers;
+            auto tick=[&](int mask,uint64_t t){return triggers.Update(true,mask&1?1.f:0.f,mask&2?1.f:0.f,t);};
+            int first=leftFirst?1:2;
+            require(!tick(3,0).reload,"held triggers at startup ignored");
+            tick(0,1);
+            auto pending=tick(first,10);
+            require(!pending.aim && !pending.fire,"no shot before chord");
+            auto vent=tick(3,60);
+            require(vent.reload && !vent.fire && !vent.aim,"vent in either order");
+            require(!tick(3,120).reload,"no repeated reload");
+            auto release=tick(first,140);
+            require(!release.aim && !release.fire && !tick(3,155).reload,"both must release");
+            tick(0,160);
+            require(tick(3,170).reload,"same-frame vent");
+            tick(0,180);tick(first,190);
+            auto tap=tick(0,210);
+            require(tap.aim==leftFirst && tap.fire!=leftFirst,"short tap preserved");
+            tick(first,220);
+            auto normal=tick(3,271);
+            require(normal.aim && normal.fire && !normal.reload,"staggered aim and fire");
+            triggers.Update(false,0,0,300);
+            require(!tick(3,310).reload,"no reload returning from F7");
+            tick(0,320);tick(first,330);
+            auto held=tick(first,390);
+            require(held.aim==leftFirst && held.fire!=leftFirst,"normal trigger hold");
+            require(!tick(3,400).reload,"adding fire while aiming never reloads");
+        }
         BF2VR::QuestWalk walk;
         walk.Update(true,-.7f,.8f);require(walk.x==-1 && walk.y==1,"diagonal walking");
         walk.Update(true,-.28f,.12f);require(walk.x==-1 && !walk.y,"stick hysteresis");
@@ -176,6 +217,22 @@ int main() {
                 "left grip pause emits one event per press");
         require(!pauseGrip.Update(false,true) && !pauseGrip.Update(true,true),
                 "holding grip across focus changes cannot open the menu");
+        BF2VR::MenuPointerOwner owner;
+        const Vec4 still{0,0,1,0},jitter{.003f,0,1,0},turn{.06f,0,.9982f,0};
+        require(!owner.Update(10,10,still,false,false,0) &&
+                !owner.Update(10,10,jitter,false,false,20),"idle hand leaves mouse alone");
+        require(owner.Update(10,10,turn,false,false,50),"deliberate controller wake");
+        owner.Expect(25,30);
+        require(owner.Update(25,30,turn,false,false,80),"ignore our own cursor warp");
+        require(!owner.Update(25,30,turn,false,false,501),"idle timeout");
+        require(owner.Update(25,30,turn,true,false,502),"fresh trigger wakes pointer");
+        require(!owner.Update(26,30,turn,true,false,510),"mouse immediately wins during drag");
+        require(!owner.Update(26,30,still,true,false,1250),"held trigger cannot steal cursor");
+        require(!owner.Update(26,30,turn,false,true,1260) &&
+                !owner.Update(26,30,still,false,false,1500),"mouse drag and grace period");
+        require(owner.Update(26,30,turn,false,false,2000),"intentional motion resumes controller");
+        owner.Reset();
+        require(!owner.Update(26,30,turn,false,false,2010),"menu reopen starts without warping");
         BF2VR::QuestPointer pointer;
         auto sample=pointer.Update({0,0,1,0},true,.25f);
         require(sample && sample->x==.5f && sample->y==.5f && !sample->click,

@@ -1,6 +1,7 @@
 #include <thread>
 #include <chrono>
 #include <QuestGamepad.h>
+#include <SquareSource.h>
 #include <VrOptions.h>
 #include <ActionsService.h>
 // Copyright Ethan Porcaro
@@ -701,6 +702,12 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     if (SUCCEEDED(hr)) hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
                     if (SUCCEEDED(hr)) {
                         D3D11_TEXTURE2D_DESC actual{}; backbuffer->GetDesc(&actual);
+                        squareSource.windowed=desc.Windowed!=FALSE;
+                        if(squareSource.expected.load()) {
+                            auto* current=DXRenderer::getScreen();
+                            if(isValidPtr(current)) squareSource.Observe(actual.Width,actual.Height,current->bufferWidth,current->bufferHeight);
+                            else squareSource.Observe(actual.Width,actual.Height,0,0);
+                        }
                         static UINT loggedWidth=0,loggedHeight=0;
                         if (actual.Width!=loggedWidth || actual.Height!=loggedHeight) {
                             loggedWidth=actual.Width; loggedHeight=actual.Height;
@@ -709,16 +716,8 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                         }
                     }
                     if (SUCCEEDED(hr)) {
-                        static float lastSharpness=0.f;
-                        const float sharpness=Runtime::eyeSharpness;
-                        if(sharpness!=lastSharpness) {
-                            lastSharpness=sharpness;
-                            const HRESULT filter=frameBlitter->SetEyeSharpness(sharpness);
-                            if(SUCCEEDED(filter))Logging::Log(std::format("[D3D11] Eye sharpening set to {:.2f}",sharpness));
-                            else Logging::Log("[D3D11] Eye sharpening update failed; previous filter retained",static_cast<int>(filter));
-                        }
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
-                            OpenXRService::swapchainWidth, OpenXRService::swapchainHeight);
+                            OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));

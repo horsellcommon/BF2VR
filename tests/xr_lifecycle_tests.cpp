@@ -1,6 +1,9 @@
 // Exercises production OpenXRService with a strict fake XR runtime and real
 // software D3D11 textures. No game, injection, HMD, or installed XR runtime.
 #include <OpenXRService.h>
+#include <BF2Service.h>
+static bool expectRepeat=false;
+static float expectedLeft=-.8f;
 #include <ActionsService.h>
 #include <D3DService.h>
 #include <Logging.h>
@@ -119,10 +122,15 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info)
     if (info->layerCount) {
         const auto* layer = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[0]);
         for (int eye=0; eye<2; ++eye) {
+            if(expectedNativeFov && Runtime::horizontalScale>1.f) {
+                const auto& f=layer->views[eye].fov;
+                require(f.angleUp==.6f && f.angleDown==-.6f && std::abs(f.angleRight+expectedLeft)<1e-5f,
+                        "width preserves height and centred stereo");
+            }
             const int image = Runtime::swapCapturedEyes ? 1-eye : eye;
             require(layer->views[eye].subImage.swapchain == reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(10+image)), "submitted image routing");
-            require(layer->views[eye].pose.position.x == (eye ? .03f : -.03f) &&
-                    layer->views[eye].fov.angleLeft == (expectedNativeFov ? -.8f : -.7f+.1f*eye),
+            require(layer->views[eye].pose.position.x == (eye && !expectRepeat ? .03f : -.03f) &&
+                    layer->views[eye].fov.angleLeft == (expectedNativeFov ? expectedLeft : -.7f+.1f*(expectRepeat ? 0 : eye)),
                     "eye pose and asymmetric FOV stay with compositor eye");
         }
     }
@@ -184,6 +192,19 @@ int main() {
             require(OpenXRService::FinishEye(), "complete stereo frame");
             require(layers == 2, "eye and HUD layers submitted");
         }
+        for(bool repeat : {true,false}) {
+            expectRepeat=repeat;
+            Runtime::repeatLeftView=repeat;
+            require(OpenXRService::PrepareDraw(),"history left");
+            auto left=BF2Service::projMatrix.z.x;
+            Runtime::repeatLeftView=!repeat;
+            require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw(),"history right");
+            require(BF2Service::viewMatrix.o.x==(repeat ? -.03f : .03f) &&
+                    BF2Service::headCenterMatrix.o.x==0 &&
+                    (BF2Service::projMatrix.z.x==left)==repeat,"history pair stable across toggle");
+            require(OpenXRService::FinishEye(),"history submit");
+        }
+        Runtime::repeatLeftView=false;
         for (bool swapped : {true, false}) {
             Runtime::swapCapturedEyes = swapped;
             require(OpenXRService::PrepareDraw(), "swap diagnostic left acquire");
@@ -191,6 +212,8 @@ int main() {
             require(OpenXRService::PrepareDraw(), "swap diagnostic right acquire");
             require(OpenXRService::FinishEye(), "swap diagnostic pair submits");
         }
+        require(Runtime::horizontalScale==1.05f,"calibrated startup width");
+        expectedLeft=std::atan(1.05f*std::tan(-.8f));
         Runtime::nativeSubmissionFov=true; expectedNativeFov=true;
         require(OpenXRService::PrepareDraw(), "native FOV pair left");
         OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});
@@ -198,6 +221,27 @@ int main() {
         require(OpenXRService::PrepareDraw(), "native FOV pair right");
         OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});
         require(OpenXRService::FinishEye(), "native FOV pair submit");
+        for(float width:{1.05f,1.30f,1.f}) {
+            Runtime::horizontalScale=width;
+            expectedLeft=width==1.f ? -.8f : std::atan(width*std::tan(-.8f));
+            require(OpenXRService::PrepareDraw(),"width left");
+            OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});
+            require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw(),"width right");
+            OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});
+            require(OpenXRService::FinishEye(),"width pair");
+        }
+        expectedLeft=-1.26f;
+        Runtime::focusCopy=true;
+        for(int pass=0;pass<3;++pass) {
+            require(OpenXRService::PrepareDraw() && OpenXRService::focusPair==(pass==1),"crop needs wide previous pair");
+            expectedLeft=pass==1 ? std::atan(-.5f*std::tan(1.26f)) : -1.26f;
+            OpenXRService::RecordNativeFov({-1.26f,1.26f,.9f,-.9f});
+            if(pass==1)Runtime::focusCopy=false;
+            require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw() && OpenXRService::focusPair==(pass==1),"crop stable for pair");
+            OpenXRService::RecordNativeFov({-1.26f,1.26f,.9f,-.9f});
+            require(OpenXRService::FinishEye(),"crop submit");
+        }
+        expectedLeft=-.8f;
         expectedNativeFov=false;
         require(OpenXRService::PrepareDraw(), "fresh pair fallback left");
         OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});

@@ -3,7 +3,6 @@
 #include <Runtime.h>
 #include <MenuInput.h>
 #include <BF2Service.h>
-#include <OpenXRService.h>
 #include <Logging.h>
 #include <atomic>
 #include <array>
@@ -13,22 +12,23 @@
 
 namespace BF2VR {
 namespace {
-struct Option { const wchar_t* label;const wchar_t* file;float low,high,step; };
+struct Option { const wchar_t* label;const wchar_t* file;float low,high,step,initial; };
 constexpr std::array options{
-    Option{L"World units per metre",L"WorldUnitsPerMeter.txt",.5f,2.f,.025f},
-    Option{L"Menu scale",L"MenuScale.txt",.25f,1.f,.05f},
-    Option{L"Projection render scale",L"XRProjectionScale.txt",1.f,Runtime::maxXrProjectionScale,.05f},
-    Option{L"Eye sharpening",L"EyeSharpness.txt",0.f,.5f,.05f},
-    Option{L"Gameplay HUD scale",L"HudScale.txt",.25f,1.f,.05f},
-    Option{L"Turn speed",L"TurnSpeed.txt",100.f,2000.f,50.f},
-    Option{L"Anchor crosshair and markers",nullptr,0.f,1.f,1.f},
-    Option{L"Camera FOV",L"",90.f,115.f,1.f},
-    Option{L"Recenter headset",nullptr,0.f,0.f,0.f}
+    Option{L"World units per metre",L"WorldUnitsPerMeter.txt",.5f,2.f,.025f,Runtime::defaultWorldUnits},
+    Option{L"Menu scale",L"MenuScale.txt",.25f,1.f,.05f,Runtime::defaultMenuScale},
+    Option{L"Gameplay HUD scale",L"HudScale.txt",.25f,1.f,.05f,Runtime::defaultHudScale},
+    Option{L"Turn speed",L"TurnSpeed.txt",100.f,2000.f,50.f,Runtime::defaultQuestTurnSpeed},
+    Option{L"Anchor crosshair and markers",nullptr,0.f,1.f,1.f,1.f},
+    Option{L"Camera FOV",L"",90.f,115.f,1.f,Runtime::defaultCameraFov},
+    Option{L"Horizontal scale",L"HorizontalScale.txt",1.f,1.30f,.01f,Runtime::defaultHorizontalScale},
+    Option{L"Recenter headset",nullptr,0.f,0.f,0.f,0.f}
 };
 constexpr UINT width=VrOptions::Width,height=VrOptions::Height;
 std::filesystem::path folder;
 std::atomic_bool visible=false;
-std::atomic_int selected=0,adjustment=0;
+struct Adjustment {int row=-1;int delta=0;}; // zero delta restores the selected default
+std::atomic<Adjustment> adjustment{Adjustment{}};
+std::atomic_int selected=0;
 std::atomic_bool recenter=false;
 std::unique_ptr<FrameBlitter> blitter;
 Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
@@ -38,12 +38,11 @@ float Value(int row) {
     switch(row) {
     case 0:return Runtime::worldUnitsPerMeter;
     case 1:return MenuInput::Scale();
-    case 2:return Runtime::xrProjectionScale;
-    case 3:return Runtime::eyeSharpness;
-    case 4:return Runtime::hudScale;
-    case 5:return Runtime::questLookSpeed;
-    case 6:return Runtime::hudAnchorsEnabled?1.f:0.f;
-    case 7:return Runtime::cameraFov.load();
+    case 2:return Runtime::hudScale;
+    case 3:return Runtime::questLookSpeed;
+    case 4:return Runtime::hudAnchorsEnabled?1.f:0.f;
+    case 5:return Runtime::cameraFov.load();
+    case 6:return Runtime::horizontalScale.load();
     default:return 0.f;
     }
 }
@@ -51,12 +50,17 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     std::array<std::wstring,options.size()> lines;
     std::wstring text;
     for(int i=0;i<static_cast<int>(options.size());++i) {
-        auto value=i==7?std::format(L"{:.0f}%",Value(i)):i==5?std::format(L"{:.0f}",Value(i)):
-            i<5?std::format(L"{:.3f}",Value(i)):
-            i==6?(Value(i)>0?L"On":L"Off"):L"Enter";
-        lines[i]=std::format(L"{}     {}",options[i].label,value);
-        if(i==7)lines[i]=std::format(L"Camera FOV     {:.0f} degrees",Value(i));
-        if(i==2)lines[i]+=std::format(L"  ({}x{})",OpenXRService::swapchainWidth,OpenXRService::swapchainHeight);
+        const auto value=Value(i);
+        std::wstring display;
+        switch(i) {
+        case 3: display=std::format(L"{:.0f}",value);break;
+        case 4: display=value>0?L"On":L"Off";break;
+        case 5: display=std::format(L"{:.0f} degrees",value);break;
+        case 6: display=std::format(L"{:.0f}%",100.f*value);break;
+        case 7: display=L"Enter";break;
+        default: display=std::format(L"{:.3f}",value);
+        }
+        lines[i]=std::format(L"{}     {}",options[i].label,display);
         text+=lines[i];
     }
     text+=std::to_wstring(row);
@@ -85,15 +89,15 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     RECT rect{0,0,width,height};
     auto brush=CreateSolidBrush(RGB(22,28,38));
     FillRect(dc,&rect,brush);DeleteObject(brush);
-    rect={16,65+row*44,width-16,106+row*44};
+    rect={16,65+row*49,width-16,110+row*49};
     brush=CreateSolidBrush(RGB(43,64,92));
     FillRect(dc,&rect,brush);DeleteObject(brush);
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,RGB(244,246,255));
     TextOutW(dc,26,16,L"BF2VR OPTIONS",13);
     for(int i=0;i<static_cast<int>(options.size());++i)
-        TextOutW(dc,28,71+i*44,lines[i].data(),static_cast<int>(lines[i].size()));
-    constexpr wchar_t footer[]=L"Up / Down: select    Left / Right: change    F7: close";
+        TextOutW(dc,28,70+i*49,lines[i].data(),static_cast<int>(lines[i].size()));
+    constexpr wchar_t footer[]=L"Up/Down Select   Left/Right Change   R Reset   F7 Close";
     TextOutW(dc,25,476,footer,static_cast<int>(std::size(footer)-1));
     GdiFlush();
     auto* color=static_cast<uint32_t*>(pixels);
@@ -115,14 +119,20 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
         return true;
     }
     if(!visible)return false;
+    if(key=='R') {
+        const int row=selected;
+        if(message==WM_KEYDOWN && !(flags&(1ll<<30)) && row<7)
+            adjustment.store({row,0});
+        return true;
+    }
     if(key!=VK_UP && key!=VK_DOWN && key!=VK_LEFT && key!=VK_RIGHT && key!=VK_RETURN)return false;
     if(message==WM_KEYUP)return true;
     const int row=selected;
     if(key==VK_UP || key==VK_DOWN)
         selected=(row+static_cast<int>(options.size())+(key==VK_UP?-1:1))%static_cast<int>(options.size());
-    else if(key==VK_RETURN && row==8)recenter=true;
-    else if((key==VK_LEFT || key==VK_RIGHT) && row<8)
-        adjustment=(row+1)*(key==VK_LEFT?-1:1);
+    else if(key==VK_RETURN && row==7)recenter=true;
+    else if((key==VK_LEFT || key==VK_RIGHT) && row<7)
+        adjustment.store({row,key==VK_LEFT?-1:1});
     return true;
 }
 
@@ -133,16 +143,16 @@ bool VrOptions::Update() {
         std::lock_guard lock(Runtime::mutex);
         BF2Service::ResetCameraAnchor(true);
     }
-    const int change=adjustment.exchange(0);
-    if(!change)return false;
-    const int row=std::abs(change)-1;
-    if(row==7) {
-        Runtime::cameraFov=std::clamp(Value(row)+(change>0?1.f:-1.f),90.f,115.f);
+    const auto [row,delta]=adjustment.exchange(Adjustment{});
+    if(row<0)return false;
+    const auto& option=options[row];
+    const float value=delta==0 ? option.initial :
+        std::clamp(Value(row)+delta*option.step,option.low,option.high);
+    if(row==5) {
+        Runtime::cameraFov=value;
         return true;
     }
-    const auto& option=options[row];
-    const float value=std::clamp(Value(row)+(change>0?option.step:-option.step),option.low,option.high);
-    if(row==6) {
+    if(row==4) {
         const auto path=folder/L"EnableHudAnchors.flag";
         if(value>0) {
             std::ofstream out(path,std::ios::app);
@@ -182,7 +192,7 @@ bool VrOptions::Draw(ID3D11Device* device,ID3D11DeviceContext* context,
     }
 }
 void VrOptions::Shutdown() {
-    visible=false;adjustment=0;recenter=false;
+    visible=false;adjustment.store(Adjustment{});recenter=false;
     blitter.reset();texture.Reset();lastText.clear();
 }
 }

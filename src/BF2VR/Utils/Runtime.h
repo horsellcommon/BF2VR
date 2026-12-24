@@ -6,6 +6,11 @@ namespace BF2VR {
 // Hooks remain resident until process exit. Serialize shared engine/XR state,
 // but never hold this lock while calling the original engine camera or Present.
 struct Runtime {
+    static constexpr float defaultHorizontalScale=1.05f;
+    static inline std::atomic<float> horizontalScale{defaultHorizontalScale};
+    static inline std::atomic_bool sourceTest=false;
+    static inline std::atomic_bool focusCopy=false;
+    static inline std::atomic_bool repeatLeftView=false;
     static constexpr float defaultCameraFov=105.f;
     static inline std::atomic<float> cameraFov{defaultCameraFov};
     static inline std::recursive_mutex mutex;
@@ -28,8 +33,10 @@ struct Runtime {
     static inline std::atomic_bool questNativeLook=false;
     static constexpr float defaultQuestTurnSpeed=1500.f;
     static inline std::atomic<float> questLookSpeed=defaultQuestTurnSpeed;
-    static inline std::atomic<float> hudScale=.25f;
-    static inline std::atomic<float> eyeSharpness = 0.f;
-    static inline std::atomic<float> worldUnitsPerMeter{1.075f};
+    static constexpr float defaultMenuScale=.375f;
+    static constexpr float defaultHudScale=.4f;
+    static inline std::atomic<float> hudScale=defaultHudScale;
+    static constexpr float defaultWorldUnits=1.075f;
+    static inline std::atomic<float> worldUnitsPerMeter{defaultWorldUnits};
 };
 }

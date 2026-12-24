@@ -42,6 +42,42 @@ public:
     }
 };
 
+// Reserve a short interval for the second trigger before sending a mouse
+// press. Once aim or fire starts, adding the other trigger never vents.
+class QuestTriggers {
+    enum Phase { WaitRelease, Ready, Pending, Normal, Vent } phase=WaitRelease;
+    unsigned previous=0;
+    uint64_t start=0;
+public:
+    static constexpr uint64_t chordMs=50;
+    struct Output { bool aim=false,fire=false,reload=false; };
+    Output Update(bool active,float left,float right,uint64_t now) {
+        if(!active || !std::isfinite(left) || !std::isfinite(right)) {
+            phase=WaitRelease;previous=0;return {};
+        }
+        const unsigned buttons=(left>((previous&1)?.40f:.55f)?1u:0u) |
+                               (right>((previous&2)?.35f:.55f)?2u:0u);
+        const unsigned old=previous;
+        previous=buttons;
+        if(!buttons) {
+            const bool tap=phase==Pending;
+            phase=Ready;
+            return {tap && old==1,tap && old==2,false};
+        }
+        if(phase==WaitRelease || phase==Vent)return {};
+        if(phase==Ready) {phase=Pending;start=now;}
+        if(phase==Pending) {
+            if(buttons==3 && now-start<=chordMs) {
+                phase=Vent;
+                return {false,false,true};
+            }
+            if(now-start<chordMs && (!old || old==buttons))return {};
+            phase=Normal;
+        }
+        return {bool(buttons&1),bool(buttons&2),false};
+    }
+};
+
 struct QuestWalk {
     int x=0,y=0;
     static int Direction(float v,int old) {

@@ -1,6 +1,11 @@
 #include <VrOptions.h>
-bool BF2VR::VrOptions::Key(UINT,WPARAM,LPARAM) {return false;}
+#include <BF2Service.h>
+#include <Runtime.h>
+#include <fstream>
+static bool recentered=false;
+void BF2VR::BF2Service::ResetCameraAnchor(bool) {recentered=true;}
 #include <MenuInput.h>
+#include <SquareSource.h>
 #include <Logging.h>
 #include <DxgiProbe.h>
 #include <safetyhook.hpp>
@@ -13,8 +18,13 @@ HRESULT Present(IDXGISwapChain* chain, UINT interval, UINT flags) {
     return hook.unsafe_call<HRESULT>(chain, interval, flags);
 }
 namespace BF2VR { void Logging::Log(const std::string& text,int){std::cout<<text<<"\n";} }
+IDXGISwapChain* resizeChain=nullptr;
 WNDPROC nativeTestWindow=nullptr;LPARAM observedMouse=0;
 LRESULT CALLBACK TestMenuWindow(HWND h,UINT message,WPARAM w,LPARAM l) {
+    if(message==WM_SIZE && resizeChain) {
+        resizeChain->ResizeBuffers(0,LOWORD(l),HIWORD(l),DXGI_FORMAT_UNKNOWN,0);
+        return 0;
+    }
     if(message==WM_MOUSEMOVE)observedMouse=l;
     return CallWindowProcW(nativeTestWindow,h,message,w,l);
 }
@@ -66,10 +76,67 @@ int main() {
         require(SetWindowLongPtrW(probe.window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(TestMenuWindow))!=0,"install hidden test window handler");
         BF2VR::MenuInput::Initialize(probe.window);
         require(GetWindowLongPtrW(probe.window,GWLP_WNDPROC)!=reinterpret_cast<LONG_PTR>(TestMenuWindow),"native menu input window hook installed");
+        BF2VR::SquareSource square;
+        resizeChain=probe.chain.Get();
+        auto verifySize=[&](unsigned side) {
+            RECT bounds{};
+            require(GetWindowRect(probe.window,&bounds) && bounds.left==(16-int(side))/2 &&
+                bounds.top==(16-int(side))/2,"centred window and original position restored");
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
+            require(SUCCEEDED(resizeChain->GetBuffer(0,IID_PPV_ARGS(&buffer))),"DXGI square buffer");
+            D3D11_TEXTURE2D_DESC desc{};buffer->GetDesc(&desc);
+            RECT client{};
+            require(desc.Width==side && desc.Height==side && GetClientRect(probe.window,&client) &&
+                client.right==side && client.bottom==side,"client and DXGI sizes match");
+        };
+        require(!square.Request(probe.window,1),"reject exclusive mode");
+        square.windowed=true;
+        require(square.Request(probe.window,1),"request 2160");
+        verifySize(2160);
+        for(int i=0;i<4;++i)square.Observe(2160,2160,16,16);
+        square.Tick(true,10);require(square.state==square.Waiting,"reject mismatched engine");
+        for(int i=0;i<4;++i)square.Observe(2160,2160,2160,2160);
+        square.Tick(true,20);require(square.state==square.Active,"confirmed square");
+        square.Tick(false,30);verifySize(16);
+        for(int i=0;i<4;++i)square.Observe(16,16,16,16);
+        square.Tick(false,40);require(square.state==square.Idle,"verified restore");
+        require(square.Request(probe.window,50),"repeat request");verifySize(2160);
+        square.Tick(true,5051);verifySize(16);
+        require(square.state==square.Restoring,"timeout restores desktop");
+        resizeChain=nullptr;
         const LPARAM originalMouse=MAKELPARAM(7,9);SendMessageW(probe.window,WM_MOUSEMOVE,0,originalMouse);
         require(observedMouse==originalMouse,"disabled menu mapping passes native mouse message unchanged");
         POINT cursor{0x7fffffff,0x7fffffff};
         require(GetCursorPos(&cursor) && cursor.x!=0x7fffffff && cursor.y!=0x7fffffff,"cursor hook preserves native BOOL and POINT output");
+        using BF2VR::VrOptions;
+        using BF2VR::Runtime;
+        const auto dir=std::filesystem::temp_directory_path()/("bf2vr-settings-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+        require(std::filesystem::create_directory(dir),"isolated F7 settings");
+        VrOptions::Initialize(dir); Runtime::enabled=true;
+        auto key=[](WPARAM k){return VrOptions::Key(WM_KEYDOWN,k,0);};
+        require(!key('R') && !VrOptions::Update(),"closed overlay passes R through");
+        require(key(VK_F7),"open overlay");
+        Runtime::cameraFov=112.f;
+        const char* names[]={"WorldUnitsPerMeter.txt","MenuScale.txt","HudScale.txt","TurnSpeed.txt","EnableHudAnchors.flag",nullptr,"HorizontalScale.txt"};
+        const float defaults[]={1.075f,.375f,.4f,1500.f,1.f,105.f,1.05f};
+        for(int row=0;row<7;++row) {
+            if(names[row] && row!=4)std::ofstream(dir/names[row])<<"0";
+            require(key('R') && key(VK_DOWN) && VrOptions::Update(),"reset targets row at key press");
+            if(row==4)require(std::filesystem::exists(dir/names[row]),"anchors default on");
+            else if(row==5)require(Runtime::cameraFov==defaults[row],"FOV reset");
+            else {
+                float saved=0;std::ifstream(dir/names[row])>>saved;
+                require(saved==defaults[row],"stored F7 default");
+            }
+            if(row<5)require(Runtime::cameraFov==112.f,"other settings unchanged");
+            require(VrOptions::Key(WM_KEYDOWN,'R',1LL<<30) && !VrOptions::Update(),"ignore R repeat");
+        }
+        require(key('R') && !VrOptions::Update() && !recentered,"R ignores recenter action");
+        key(VK_RETURN);VrOptions::Update();require(recentered,"Enter still recenters");
+        key(VK_F7);require(!key('R'),"R released to gameplay");
+        VrOptions::Shutdown();Runtime::enabled=false;
+        for(auto name:names)if(name)std::filesystem::remove(dir/name);
+        std::filesystem::remove(dir);
         BF2VR::MenuInput::Shutdown();
         require(GetWindowLongPtrW(probe.window,GWLP_WNDPROC)==reinterpret_cast<LONG_PTR>(TestMenuWindow),"menu shutdown restores previous window procedure");
         SetWindowLongPtrW(probe.window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(nativeTestWindow));
