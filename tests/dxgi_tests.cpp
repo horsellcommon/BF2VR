@@ -1,4 +1,7 @@
 #include <VrOptions.h>
+#ifdef BF2VR_DIAGNOSTICS
+#include <RotationTrace.h>
+#endif
 #include <VisualOverrides.h>
 #include <BF2Service.h>
 #include <Runtime.h>
@@ -125,6 +128,24 @@ int main() {
         WorldRenderSettings world{};
         world.aaDisocclusionFactor=.25f;
         world.localReflectionEnable=world.motionBlurEnable=true;
+        BF2VR::PostEffects post{};
+        constexpr int expectedEffects[]={0,1,1,0,1,1,0,0,1};
+        for(int i=0;i<=BF2VR::Runtime::aaRow;++i)
+            require(BF2VR::Runtime::effects[i]==expectedEffects[i] &&
+                    BF2VR::Runtime::defaultEffect(i)==expectedEffects[i],"VR effect startup and reset values");
+        require(BF2VR::Runtime::taaPercent==100,"TAA rejection 1.00");
+        BF2VR::VrEffectDefaults visualDefaults;
+        for(bool ray:{false,true})for(bool blur:{false,true}) {
+            world.motionBlurEnable=blur;post.screenSpaceRaytrace=ray;
+            visualDefaults.Update(&world,&post,true);
+            visualDefaults.Update(&world,&post,true);
+            require(!world.motionBlurEnable && !post.screenSpaceRaytrace && world.localReflectionEnable,"VR effects defaults");
+            visualDefaults.Update(&world,&post,true,false,true);
+            require(post.screenSpaceRaytrace==ray && !world.motionBlurEnable,"independent ray restore");
+            visualDefaults.Update(&world,&post,true);
+            visualDefaults.Update(&world,&post,false);
+            require(post.screenSpaceRaytrace==ray && world.motionBlurEnable==blur,"restore original effects on shutdown");
+        }
         BF2VR::TaaOverride taa;
         require(taa.Update(&world,true) && world.aaDisocclusionFactor==1.f &&
             world.localReflectionEnable && world.motionBlurEnable,"TAA only");
@@ -140,6 +161,29 @@ int main() {
         using BF2VR::Runtime;
         const auto dir=std::filesystem::temp_directory_path()/("bf2vr-settings-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
         require(std::filesystem::create_directory(dir),"isolated F7 settings");
+#ifdef BF2VR_DIAGNOSTICS
+        {
+            BF2VR::RotationTrace trace;
+            DXGI_SWAP_CHAIN_DESC desc{};
+            auto path=dir/"rotation.csv";
+            require(SUCCEEDED(live.chain->GetDesc(&desc)) && trace.Start(path),"rotation trace startup");
+            trace.draws=12;
+            auto row=trace.Begin(live.chain.Get(),desc,0,0,BF2VR::RotationTrace::Clock::now(),true,false);
+            require(row.before.index==-1 && row.draws==12 && trace.draws==0,"legacy chain and draw counters");
+            trace.BeforeCopy(row,device.Get(),context.Get());
+            require(row.waitStatus==0 && !trace.event,"baseline skips GPU wait");
+            trace.Finish(row,row.before,S_OK,15,true);
+            require(!trace.active && std::filesystem::file_size(path)>0,"rotation trace completion");
+            require(trace.Start(path,true),"wait trace starts");
+            auto waited=trace.Begin(live.chain.Get(),desc,0,0,BF2VR::RotationTrace::Clock::now(),false,false);
+            trace.BeforeCopy(waited,device.Get(),context.Get());
+            require(waited.waitStatus==1 || waited.waitStatus==2,"GPU event completed or reached polling limit");
+            trace.Finish(waited,waited.before,S_OK,20,true);
+            require(!trace.waitEnabled && !trace.event && trace.Start(path) && !trace.waitEnabled,"wait expires after trace");
+            trace.Stop();
+            std::filesystem::remove(path);
+        }
+#endif
         VrOptions::Initialize(dir); Runtime::enabled=true;
         auto key=[](WPARAM k){return VrOptions::Key(WM_KEYDOWN,k,0);};
         require(!key('R') && !VrOptions::Update(),"closed overlay passes R through");
@@ -161,7 +205,46 @@ int main() {
         }
         require(key('R') && !VrOptions::Update() && !recentered,"R ignores recenter action");
         key(VK_RETURN);VrOptions::Update();require(recentered,"Enter still recenters");
+#ifdef BF2VR_DIAGNOSTICS
+        require(key(VK_TAB) && key(VK_LEFT) && !Runtime::effects[0],"unavailable effects ignored");
+        Runtime::worldAvailable=true;Runtime::postAvailable=true;
+        for(int i=0;i<8;++i) {
+            require(Runtime::effects[i]==Runtime::defaultEffect(i),"effect startup");
+            key(VK_LEFT);
+            if(i==3)require(Runtime::taaPercent==75,"TAA step");
+            else require(Runtime::effects[i]==1,"effect disabled");
+            key(VK_RIGHT);
+            require(!Runtime::effects[i],"restore game setting");
+            key('R');
+            require(Runtime::effects[i]==Runtime::defaultEffect(i) && Runtime::taaPercent==100,"restore effect");
+            key(VK_DOWN);
+        }
+        BF2VR::AaOverride aa;
+        world.postProcessAaMode=8;world.temporalAaJitterCount=8;
+        const float rejection=world.aaDisocclusionFactor;
+        Runtime::aaAvailable=aa.Update(&world,false);
+        key(VK_LEFT);
+        require(Runtime::effects[Runtime::aaRow] && aa.Update(&world,true) && world.postProcessAaMode==0,"AA off");
+        aa.Update(&world,true);
+        require(world.temporalAaJitterCount==8 && world.aaDisocclusionFactor==rejection,"AA isolated");
+        key(VK_RIGHT);
+        require(!Runtime::effects[Runtime::aaRow] && aa.Update(&world,false) && world.postProcessAaMode==8,"restore TAA");
+        key('R');
+        require(Runtime::effects[Runtime::aaRow],"reset AA to off");
+        world.postProcessAaMode=3;aa.Update(&world,true);aa.Update(&world,false);
+        require(world.postProcessAaMode==3,"restore non-TAA mode");
+        world.postProcessAaMode=99;
+        require(!aa.Update(&world,true) && world.postProcessAaMode==99,"unknown AA ignored");
+        BF2VR::DisableEffect<bool> ray;
+        bool enabled=true;
+        ray.Update(enabled,true);ray.Update(enabled,true);require(!enabled,"disable ray tracing");
+        ray.Update(enabled,false);require(enabled,"restore ray tracing");
+        taa.Update(&world,true,.75f);taa.Update(&world,true,.25f);taa.Update(&world,false);
+        require(world.aaDisocclusionFactor==.5f,"TAA slider retains game value");
+        key(VK_TAB);
+#else
         require(!key(VK_TAB),"no experimental effects page");
+#endif
         key(VK_F7);require(!key('R'),"R released to gameplay");
         VrOptions::Shutdown();Runtime::enabled=false;
         for(auto name:names)if(name)std::filesystem::remove(dir/name);

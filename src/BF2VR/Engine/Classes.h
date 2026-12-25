@@ -143,35 +143,6 @@ class RenderView {
     Matrix4 viewProjectionInverse;  // 0x04B0
 };
 
-class Skybox {
- public:
-     char pad_0000[712];  // 0x0000
-     bool enable;  // 0x02C8
-
-    static Skybox* GetInstance() {
-        __int64 off1 = *reinterpret_cast<__int64*>(OFFSETSKYBOX);
-        if (!isValidPtr(reinterpret_cast<void*>(off1))) {
-            return nullptr;
-        }
-
-        __int64 off2 = *reinterpret_cast<__int64*>(off1 + 0xc0);
-        if (!isValidPtr(reinterpret_cast<void*>(off2))) {
-            return nullptr;
-        }
-
-        __int64 off3 = *reinterpret_cast<__int64*>(off2 + 0x5e8);
-        if (!isValidPtr(reinterpret_cast<void*>(off3))) {
-            return nullptr;
-        }
-
-        Skybox* skybox = *reinterpret_cast<Skybox**>(off3 + 0x138);
-        if (!isValidPtr(skybox)) {
-            return nullptr;
-        }
-        return skybox;
-    }
-};
-
 class GameRenderSettings {
  public:
     char pad_0000[40];  // 0x0000
@@ -200,7 +171,9 @@ class WorldRenderSettings {
     bool motionBlurEnable;  // 0x01AC
     char pad_01AD[59];  // 0x01AD
     bool skyLightingEnable;  // 0x01E8
-    char pad_01E9[403];  // 0x01E9
+    char pad_01E9[395];  // 0x01E9
+    int32_t postProcessAaMode;  // 0x0374
+    int32_t temporalAaJitterCount;  // 0x0378
     float aaDisocclusionFactor;  // 0x037C
     char pad_0380[394];  // 0x0380
     bool specularLightingEnable;  // 0x050A
@@ -217,92 +190,11 @@ class WorldRenderSettings {
 };
 
 
-class GlobalPostProcessSettings {
- public:
-    char pad_0000[148];  // 0x0000
-    float forceEV;  // 0x0094
-    char pad_0098[44];  // 0x0098
-    int32_t forceDofEnable;  // 0x00C4
-    float forceDofBlurFactor;  // 0x00C8
-    char pad_00CC[4];  // 0x00CC
-    float forceDofFocusDistance;  // 0x00D0
-    char pad_00D4[20];  // 0x00D4
-    float forceSpriteDofNearStart;  // 0x00E8
-    float forceSpriteDofNearEnd;  // 0x00EC
-    float forceSpriteDofFarStart;  // 0x00F0
-    float forceSpriteDofFarEnd;  // 0x00F4
-    float forceSpriteDofBlurMax;  // 0x00F8
-    char pad_00FC[284];  // 0x00FC
-    bool forceEVEnable;  // 0x0218
-    char pad_0219[6];  // 0x0219
-    bool bloomEnable;  // 0x021F
-    char pad_0220[9];  // 0x0220
-    bool VignetteEnable;  // 0x229
-    char pad_022A[1];  // 0x022A
-    bool ColorGradingEnable;  // 0x22B
-    char pad_022C[3];  // 0x022C
-    bool FilmGrainEnable;  // 0x22f
-    char pad_0230[5];  // 0x0230
-    bool spriteDofEnable;  // 0x0235
-    char pad_0236[1];  // 0x0236
-    bool enableForeground;  // 0x0237
-    char pad_0238[2];  // 0x0238
-    bool spriteDofHalfResolutionEnable;  // 0x023A
-    char pad_023B[14];  // 0x023B
-    bool ScreenSpaceRaytraceEnable;  // 0x0249
-    bool ScreenSpaceRaytraceDeferredResolveEnable;  //  0x024A
-    bool ScreenSpaceRaytraceUseVelocityVectorsForTemporal;  //  0x024B
-    bool ScreenSpaceRaytraceSeparateCoverageEnable;  //  0x024C
-    bool ScreenSpaceRaytraceFullresEnable;  //  0x024D
-    bool ScreenSpaceRaytraceCameraCutEnable;  //  0x024E
-    bool ScreenSpaceRaytraceAsyncComputeEnable;  //  0x024F
-    char pad_0250[15];
-    bool ChromaticAberrationAllowed;  // 0x25f
-    bool LensDistortionAllowed;  // 0x260
-    char pad_0261[15];  // 0x0261
-};
-
-class UISettings {
- public:
-    char pad_0000[68];  // 0x0000
-    bool drawEnable;  // 0x0044
-
-    static UISettings* GetInstance() {
-        return *reinterpret_cast<UISettings**>(OFFSETUISETTINGS);
-    }
-};
-
 ///////////////////////////////////
 // Game
 ///////////////////////////////////
 
-class GamepadState {
- public:
-    DWORD bitmask;  // 0x0000
-    char pad_0004[12];  // 0x0004
-    float U;  // 0x0010
-    float D;  // 0x0014
-    float L;  // 0x0018
-    float R;  // 0x001C
-    float Y;  // 0x0020
-    float A;  // 0x0024
-    float X;  // 0x0028
-    float B;  // 0x002C
-    char pad_0030[8];  // 0x0030
-    float L3;  // 0x0038
-    float R3;  // 0x003C
-    float Menu;  // 0x0040
-    float Start;  // 0x0044
-    float LT;  // 0x0048
-    float RT;  // 0x004C
-    float LB;  // 0x0050
-    float RB;  // 0x0054
-    char pad_0058[184];  // 0x0058
-    Vec2 LeftThumb;  // 0x0110
-    Vec2 RightThumb;  // 0x0118
-    char pad_0120[64];  // 0x0120
-};  // Size: 0x0160
-
+#ifdef BF2VR_DIAGNOSTICS
 class GameSettings {
  public:
     char pad_0000[48];  // 0x0000
@@ -382,3 +274,4 @@ class AimingComponentData {
     float yaw;  // 0x00A8
     float pitch;  // 0x00AC
 };  // Size: 0x00B4
+#endif

@@ -1,4 +1,4 @@
-# BF2VR Improved 0.4.0
+# BF2VR Improved 0.4.1
 
 An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. *If you use this mod online then you risk a ban.*
 
@@ -8,7 +8,7 @@ An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade
 
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
-1. Extract `BF2VR-0.4.0-win64.zip` into a fresh folder. Keep all the extracted files together.
+1. Extract `BF2VR-0.4.1-win64.zip` into a fresh folder. Keep all the extracted files together.
 
 2. Start your OpenXR runtime and enter an offline match.
 
@@ -22,7 +22,7 @@ Quest controls use the game’s default keyboard and mouse bindings. If you’ve
 
 | Quest control | Action |
 | - | - |
-| Left stick | Move in eight directions at a fixed speed |
+| Left stick | Move |
 | Right stick | Look |
 | Left trigger | Aim / zoom |
 | Right trigger | Fire in gameplay / click in Battlefront menus |
@@ -32,7 +32,7 @@ Quest controls use the game’s default keyboard and mouse bindings. If you’ve
 | Left X | Left ability |
 | Left Y | Right ability |
 | Left X + Y | Middle ability |
-| Left stick click | Click while moving forward to sprint. Click again or stop moving forward to cancel. |
+| Left stick click | Sprint |
 | Right stick click | Tap to switch shoulders / hold to switch first or third person |
 | Left grip | Open or close the pause menu |
 
@@ -44,9 +44,8 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 
 ## Known issues
 
-- **‘END’ can freeze the frame** when the game window returns to its original size.
-
-- Objective and player markers may become temporarily offset during gameplay.
+- Objective and player markers may briefly drift during gameplay.
+- VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen.
 
 ## Troubleshooting and removal
 
@@ -54,7 +53,7 @@ The local log is in `Documents/BF2VR/BF2VR.txt`. The loader injects a DLL into t
 
 ## Source and validation
 
-The corresponding source and pinned dependencies are in `BF2VR-0.4.0-source.zip`.
+The corresponding source and pinned dependencies are in `BF2VR-0.4.1-source.zip`.
 
 ## Credits
 

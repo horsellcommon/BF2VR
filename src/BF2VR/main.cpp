@@ -26,8 +26,10 @@
 #include <SquareSource.h>
 #include <MenuInput.h>
 #include <VrOptions.h>
+#ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
+#endif
 namespace BF2VR {
 LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = nullptr;
 void ReadHorizontalScale(const std::filesystem::path& folder) {
@@ -94,7 +96,7 @@ DWORD WINAPI MainThread(void*) {
     previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
     Logging::Log("[CORE] BF2VR improved; offline Arcade only");
     CrashTrace::Start();
-    Logging::Log("[CORE] BF2VR 0.4.0");
+    Logging::Log("[CORE] BF2VR 0.4.1");
     Runtime::nativeSubmissionFov=true;
     Runtime::visualEnabled=false;
     wchar_t modulePath[32768]{};
@@ -102,9 +104,13 @@ DWORD WINAPI MainThread(void*) {
     const auto folder = std::filesystem::path(modulePath).parent_path();
     ReadHorizontalScale(folder);
     VrOptions::Initialize(folder);
+#ifdef BF2VR_DIAGNOSTICS
     Runtime::desktopAuditOnly=GetFileAttributesW((folder/L"DesktopHudAudit.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+#endif
     Runtime::hudAnchorsEnabled=GetFileAttributesW((folder/L"EnableHudAnchors.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+#ifdef BF2VR_DIAGNOSTICS
     Runtime::questInputTrace=GetFileAttributesW((folder/L"QuestInputTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+#endif
     bool failed=false;
     if(!ValidateGameAddresses()) {
         Logging::Log("[CORE] Unsupported game image or camera signature. No hooks installed.");
@@ -136,21 +142,31 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
             D3DService::ConfigureStartupHud(shader);
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     if(Runtime::desktopAuditOnly && GetFileAttributesW((folder/L"ObserveMarkerCamera.flag").c_str())!=INVALID_FILE_ATTRIBUTES)MarkerCameraAudit::Initialize();
+#endif
     Runtime::enabled=true;
     Logging::Log("[CORE] Ready. END or StopMod.flag disables the mod. Full restart required to reload.");
+#ifdef BF2VR_DIAGNOSTICS
     const auto captureOnlyFlag = std::filesystem::path(modulePath).parent_path() / L"CaptureOnly.flag";
     std::string lastHudSelection;
+#endif
     std::string lastScaleText;
     unsigned controlPoll = 0;
     bool requested=false;
     const bool autoSquare=GetFileAttributesW((folder/L"KeepWindowSize.flag").c_str())==INVALID_FILE_ATTRIBUTES;
+#ifdef BF2VR_DIAGNOSTICS
+    ULONGLONG traceStart=0;
+    auto saveTrace=[&] {
+        BF2Service::SavePoseTrace(folder/(L"PoseTrace-"+std::to_wstring(traceStart)+L".csv"));
+        traceStart=0;
+    };
+#endif
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
         const bool optionsChanged=VrOptions::Update();
         if (++controlPoll >= 50 || optionsChanged) {
             controlPoll = 0;
             ReadHorizontalScale(folder);
-            Runtime::questNativeLook=GetFileAttributesW((folder/L"QuestNativeLook.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
             float lookSpeed=Runtime::defaultQuestTurnSpeed;char lookTrailing=0;
             std::ifstream lookFile(folder/L"TurnSpeed.txt");
             if(!lookFile)lookFile.open(folder/L"QuestLookSpeed.txt");
@@ -165,6 +181,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
             int markerMode=1;std::ifstream markerModeFile(folder/L"MarkerProjectionMode.txt");
             if(!(markerModeFile>>markerMode)||(markerMode!=0 && markerMode!=1))markerMode=1;
             if(Runtime::hudMarkerReprojection.exchange(markerMode==1)!=(markerMode==1))Logging::Log(markerMode?"[HUD_ANCHOR] Character-camera marker reprojection":"[HUD_ANCHOR] Preserve native marker screen positions");
+#ifdef BF2VR_DIAGNOSTICS
             if(Runtime::desktopAuditOnly) {
                 float x=0,y=0;std::ifstream input(folder/L"AimOffsetTest.txt");
                 if(!(input>>x>>y)||!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>1||std::abs(y)>1)x=y=0;
@@ -186,14 +203,19 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
             if(Runtime::desktopAuditOnly && GetFileAttributesW(previewMarker.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(previewMarker.c_str())) {
                 std::lock_guard lock(Runtime::mutex);D3DService::RequestHudPreview(folder/(L"HudResult-"+std::to_wstring(GetTickCount64())));
             }
+#endif
             const bool mapMenu=GetFileAttributesW((folder/L"DisableMenuInputMapping.flag").c_str())==INVALID_FILE_ATTRIBUTES &&
                 (!Runtime::desktopAuditOnly || GetFileAttributesW((folder/L"EnableMenuInputMapping.flag").c_str())!=INVALID_FILE_ATTRIBUTES);
             float menuScale=Runtime::defaultMenuScale;std::ifstream menuFile(folder/L"MenuScale.txt");
             if(menuFile && (!(menuFile>>menuScale)||!std::isfinite(menuScale)||menuScale<.25f||menuScale>1.f))menuScale=Runtime::defaultMenuScale;
-            MenuInput::Configure(mapMenu,menuScale);MenuInput::Report();
+            MenuInput::Configure(mapMenu,menuScale);
+#ifdef BF2VR_DIAGNOSTICS
+            MenuInput::Report();
+#endif
             const bool hudEnable=GetFileAttributesW((folder/L"DisableHudTransform.flag").c_str())==INVALID_FILE_ATTRIBUTES &&
                 (!Runtime::desktopAuditOnly || GetFileAttributesW((folder/L"EnableHudTransform.flag").c_str())!=INVALID_FILE_ATTRIBUTES);
             { std::lock_guard lock(Runtime::mutex);D3DService::EnableHudTransform(hudEnable); }
+#ifdef BF2VR_DIAGNOSTICS
             std::ifstream selectionFile(folder/L"HudSurfaceIndex.txt");
             std::string selectedText=selectionFile ? std::string(std::istreambuf_iterator<char>(selectionFile),{}) : "-1";
             if(selectionFile && selectedText!=lastHudSelection) {
@@ -209,6 +231,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                     std::lock_guard lock(Runtime::mutex);D3DService::QueueHudShader(shaderCode);
                 } else Logging::Log("[HUD_TRANSFORM] Shader missing or exceeds64KiB; previous retained");
             }
+#endif
             if(!Runtime::desktopAuditOnly) {
             std::ifstream scaleInput(folder/L"WorldUnitsPerMeter.txt");
             std::string scaleText=scaleInput ? std::string(std::istreambuf_iterator<char>(scaleInput),{}) : "1.075";
@@ -219,17 +242,27 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                     Logging::Log("[SCALE] World units per tracked metre="+std::to_string(*value)+"; rotation/native camera unchanged");
                 } else Logging::Log("[SCALE] Invalid WorldUnitsPerMeter.txt; keep previous value (allowed 0.5 to 2.0)");
             }
+#ifdef BF2VR_DIAGNOSTICS
             const bool follow=GetFileAttributesW((folder/L"LegacyWorldCamera.flag").c_str())==INVALID_FILE_ATTRIBUTES;
             if(follow != Runtime::followCharacterCamera.load()) {
                 std::lock_guard lock(Runtime::mutex);
                 Runtime::followCharacterCamera=follow;BF2Service::ResetCameraAnchor();
                 Logging::Log(follow ? "[CAMERA] Native camera follow enabled; legacy hand aiming disabled" : "[CAMERA] Legacy absolute headset camera enabled");
             }
+            if(traceStart && GetTickCount64()-traceStart>=20000)saveTrace();
+            if(!traceStart && GetFileAttributesW((folder/L"PoseTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES &&
+               DeleteFileW((folder/L"PoseTrace.flag").c_str())) {
+                BF2Service::StartPoseTrace();
+                traceStart=GetTickCount64();
+                Logging::Log("[POSE] Recording 20 seconds of camera positions");
+            }
+#endif
             const auto recenterMarker=folder/L"RecenterCamera.flag";
             if(GetFileAttributesW(recenterMarker.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(recenterMarker.c_str())) {
                 std::lock_guard lock(Runtime::mutex);BF2Service::ResetCameraAnchor(true);
                 Logging::Log("[CAMERA] Relative head reference will recenter on the next camera update");
             }
+#ifdef BF2VR_DIAGNOSTICS
             const bool nativeFov=GetFileAttributesW((folder/L"HeadsetSubmissionFov.flag").c_str())==INVALID_FILE_ATTRIBUTES;
             if (nativeFov != Runtime::nativeSubmissionFov.load()) {
                 std::lock_guard lock(Runtime::mutex);
@@ -248,6 +281,10 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                 sourceUntil=GetTickCount64()+15000;
             Runtime::sourceTest=GetTickCount64()<sourceUntil;
             Runtime::focusCopy=GetFileAttributesW((folder/L"FocusCopy.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+            if(DeleteFileW((folder/L"EyeTrace.flag").c_str())) {
+                std::lock_guard lock(Runtime::mutex);
+                D3DService::RequestEyeTrace(folder/(L"EyeTrace-"+std::to_wstring(GetTickCount64())+L".bin"));
+            }
             const auto captureMarker=folder/L"CaptureStereo.flag";
             if (GetFileAttributesW(captureMarker.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(captureMarker.c_str())) {
                 std::lock_guard lock(Runtime::mutex);
@@ -275,6 +312,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                 Logging::Log(!camera ? "[PERF] MODE=CAPTURE_ONLY; disregard mixed timing window" :
                     "[PERF] MODE=VR_CAMERA; disregard mixed timing window");
             }
+#endif
             }
         }
         bool running = false;
@@ -301,6 +339,9 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
         }
         Sleep(20);
     }
+#ifdef BF2VR_DIAGNOSTICS
+    if(traceStart)saveTrace();
+#endif
     Shutdown();
     return 0;
 }

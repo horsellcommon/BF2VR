@@ -451,6 +451,7 @@ void ActionsService::SyncActions() {
             ResetInput(); return;
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     if(Runtime::questInputTrace) {
         static unsigned previous=0;
         const auto click=[](const XrActionStateBoolean& state){return state.isActive && state.currentState;};
@@ -465,6 +466,7 @@ void ActionsService::SyncActions() {
                 lookValue.currentState.x,lookValue.currentState.y));
         }
     }
+#endif
 }
 void ActionsService::ResetInput() {
     for (int i = 0; i < 2; ++i) {

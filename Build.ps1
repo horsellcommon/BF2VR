@@ -1,4 +1,4 @@
-param([switch]$RunTests)
+param([switch]$RunTests, [switch]$Diagnostics)
 $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
 $cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
@@ -9,7 +9,12 @@ else {
 }
 if (!$cmakePath) { throw 'Install Visual Studio 2022 C++ Build Tools with CMake and a Windows SDK.' }
 $buildRoot = Join-Path $sourceRoot 'out\build'
-$arguments = @('-S', $sourceRoot, '-B', $buildRoot, '-G', 'Visual Studio 17 2022', '-A', 'x64')
+$diagnosticMode = 'OFF'
+if ($Diagnostics) {
+    $buildRoot = Join-Path $sourceRoot 'out\build-diagnostics'
+    $diagnosticMode = 'ON'
+}
+$arguments = @('-S', $sourceRoot, '-B', $buildRoot, '-G', 'Visual Studio 17 2022', '-A', 'x64', "-DBF2VR_DIAGNOSTICS=$diagnosticMode")
 foreach ($dependency in @('safetyhook', 'openxr', 'zydis')) {
     $dependencyRoot = Join-Path $sourceRoot "third_party\$dependency"
     if (Test-Path -LiteralPath $dependencyRoot) {

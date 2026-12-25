@@ -25,7 +25,6 @@ int nextChain = 0, failures = 0, frames = 0, layers = 0, resetCalls = 0;
 bool running = false, begun = false, render = true, tracking = true;
 bool failFormats = false, failAcquire = false, failWait = false, failBegin = false;
 bool stageSupported = true;
-bool rejectSecondLargeEye=false;
 uint32_t rightEyeMaxWidth=40;
 bool showOptions=false;
 bool expectedNativeFov = false;
@@ -41,12 +40,12 @@ XrResult XRAPI_CALL requirements(XrInstance, XrSystemId, XrGraphicsRequirementsD
     out->adapterLuid = desc.AdapterLuid; out->minFeatureLevel = D3D_FEATURE_LEVEL_11_0; return XR_SUCCESS;
 }
 void reset() {
-    showOptions=false;rejectSecondLargeEye=false;rightEyeMaxWidth=40; Runtime::xrProjectionScale=1.f;
+    showOptions=false;rightEyeMaxWidth=40;
     events.clear(); nextChain = 0; running = begun = false;
     render = tracking = stageSupported = true;
     failFormats = failAcquire = failWait = failBegin = false;
     releases.clear();
-    OpenXRService::xrExiting = false; Runtime::swapCapturedEyes = false;
+    OpenXRService::xrExiting = false;
 }
 void ready() { events.push_back(XR_SESSION_STATE_READY); events.push_back(XR_SESSION_STATE_FOCUSED); OpenXRService::HandleStates(); }
 }
@@ -73,7 +72,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEnumerateSwapchainFormats(XrSession, uint32_t c
 XRAPI_ATTR XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* out) {
     nextChain=0;
     while(nextChain<6 && chains[nextChain].texture)++nextChain;
-    if(nextChain==6 || (rejectSecondLargeEye && (nextChain==1 || nextChain==4) && info->width>32))return XR_ERROR_RUNTIME_FAILURE;
+    if(nextChain==6)return XR_ERROR_RUNTIME_FAILURE;
     auto& item = chains[nextChain]; item = {};
     D3D11_TEXTURE2D_DESC desc{}; desc.Width = info->width; desc.Height = info->height; desc.MipLevels = desc.ArraySize = 1;
     desc.Format = static_cast<DXGI_FORMAT>(info->format); desc.SampleDesc.Count = 1; desc.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -127,7 +126,11 @@ XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession, const XrFrameEndInfo* info)
                 require(f.angleUp==.6f && f.angleDown==-.6f && std::abs(f.angleRight+expectedLeft)<1e-5f,
                         "width preserves height and centred stereo");
             }
+#ifdef BF2VR_DIAGNOSTICS
             const int image = Runtime::swapCapturedEyes ? 1-eye : eye;
+#else
+            const int image=eye;
+#endif
             require(layer->views[eye].subImage.swapchain == reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(10+image)), "submitted image routing");
             require(layer->views[eye].pose.position.x == (eye && !expectRepeat ? .03f : -.03f) &&
                     layer->views[eye].fov.angleLeft == (expectedNativeFov ? expectedLeft : -.7f+.1f*(expectRepeat ? 0 : eye)),
@@ -141,46 +144,20 @@ int main() {
     try {
         require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
             &D3DService::pDevice, nullptr, &D3DService::pContext)), "software D3D11 device");
-        reset(); Runtime::xrProjectionScale=2.f;
-        require(OpenXRService::Initialize()==0 && OpenXRService::swapchainWidth==40 &&
-                OpenXRService::swapchainHeight==40, "projection scale respects the smaller eye limit and preserves aspect");
+        reset(); require(OpenXRService::Initialize()==0 && OpenXRService::swapchainWidth==32 && OpenXRService::swapchainHeight==32, "recommended eye size");
         D3D11_TEXTURE2D_DESC hudSize{};chains[2].texture->GetDesc(&hudSize);
         require(hudSize.Width==32 && hudSize.Height==32, "separate HUD swapchain stays at recommended size");
         OpenXRService::Uninitialize();
-        reset(); Runtime::xrProjectionScale=2.f;rightEyeMaxWidth=64;
-        require(OpenXRService::Initialize()==0 && OpenXRService::swapchainWidth==64 &&
-                OpenXRService::swapchainHeight==64,"2x allocation when the runtime supports it");
-        OpenXRService::Uninitialize();
-        reset(); Runtime::xrProjectionScale=1.25f;rejectSecondLargeEye=true;
-        require(OpenXRService::Initialize()==0 && OpenXRService::swapchainWidth==32,
-                "failed larger second eye releases partial swapchains and retries recommended size");
-        OpenXRService::Uninitialize();
-        reset();require(OpenXRService::Initialize()==0,"live resize setup");ready();
-        require(OpenXRService::PrepareDraw(),"prepare first eye before live resize");
-        Runtime::xrProjectionScale=1.25f;
-        require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw() &&
-                OpenXRService::swapchainWidth==32,"live resize waits for the second eye");
-        require(OpenXRService::FinishEye() && OpenXRService::PrepareDraw() &&
-                OpenXRService::swapchainWidth==40,"live resize takes effect at the next stereo frame");
-        OpenXRService::Uninitialize();
-        reset();rightEyeMaxWidth=64;
-        require(OpenXRService::Initialize()==0,"live resize rejection setup");ready();
-        Runtime::xrProjectionScale=2.f;rejectSecondLargeEye=true;
-        require(OpenXRService::PrepareDraw() && OpenXRService::swapchainWidth==32 &&
-                !chains[3].texture && !chains[4].texture,"live resize rolls back partial allocation");
-        require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw() && OpenXRService::FinishEye(),
-                "previous stereo pair still submits after resize rejection");
-        OpenXRService::Uninitialize();
         reset();require(OpenXRService::Initialize()==0,"options overlay setup");ready();
-        OpenXRService::uiLayerEnabled=false;showOptions=true;
+        showOptions=true;
         require(OpenXRService::PrepareDraw() && !OpenXRService::FinishEye() &&
                 OpenXRService::PrepareDraw() && OpenXRService::FinishEye() && layers==2,
-                "options quad submits even when the legacy UI layer is disabled");
+                "options quad submits alongside projection");
         showOptions=false;
         require(OpenXRService::PrepareDraw() && !OpenXRService::FinishEye() &&
                 OpenXRService::PrepareDraw() && OpenXRService::FinishEye() && layers==1,
                 "closing options restores projection-only submission");
-        OpenXRService::uiLayerEnabled=true;OpenXRService::Uninitialize();
+        OpenXRService::Uninitialize();
         reset(); stageSupported = false;
         require(OpenXRService::Initialize() == 0, "STAGE to LOCAL fallback and multi-mode enumeration");
         ready(); require(OpenXRService::xrRunning && OpenXRService::xrFocused, "READY then FOCUSED");
@@ -190,8 +167,17 @@ int main() {
             require(!OpenXRService::FinishEye(), "left is not a complete stereo frame");
             require(OpenXRService::PrepareDraw(), "prepare right");
             require(OpenXRService::FinishEye(), "complete stereo frame");
-            require(layers == 2, "eye and HUD layers submitted");
+            require(layers == 1, "projection only during gameplay");
         }
+        require(OpenXRService::aaOffPair,"AA off by default");
+        require(OpenXRService::PrepareDraw() && OpenXRService::aaOffPair,"AA off on left eye");
+        Runtime::effects[Runtime::aaRow]=0;
+        require(!OpenXRService::FinishEye() && OpenXRService::PrepareDraw() &&
+                OpenXRService::aaOffPair && OpenXRService::FinishEye(),"AA stable through right eye");
+        require(OpenXRService::PrepareDraw() && !OpenXRService::aaOffPair &&
+                !OpenXRService::FinishEye() && OpenXRService::PrepareDraw() &&
+                OpenXRService::FinishEye(),"AA restored for next pair");
+#ifdef BF2VR_DIAGNOSTICS
         for(bool repeat : {true,false}) {
             expectRepeat=repeat;
             Runtime::repeatLeftView=repeat;
@@ -212,6 +198,7 @@ int main() {
             require(OpenXRService::PrepareDraw(), "swap diagnostic right acquire");
             require(OpenXRService::FinishEye(), "swap diagnostic pair submits");
         }
+#endif
         require(Runtime::horizontalScale==1.05f,"calibrated startup width");
         expectedLeft=std::atan(1.05f*std::tan(-.8f));
         Runtime::nativeSubmissionFov=true; expectedNativeFov=true;
@@ -230,6 +217,7 @@ int main() {
             OpenXRService::RecordNativeFov({-.8f,.8f,.6f,-.6f});
             require(OpenXRService::FinishEye(),"width pair");
         }
+#ifdef BF2VR_DIAGNOSTICS
         expectedLeft=-1.26f;
         Runtime::focusCopy=true;
         for(int pass=0;pass<3;++pass) {
@@ -241,6 +229,7 @@ int main() {
             OpenXRService::RecordNativeFov({-1.26f,1.26f,.9f,-.9f});
             require(OpenXRService::FinishEye(),"crop submit");
         }
+#endif
         expectedLeft=-.8f;
         expectedNativeFov=false;
         require(OpenXRService::PrepareDraw(), "fresh pair fallback left");

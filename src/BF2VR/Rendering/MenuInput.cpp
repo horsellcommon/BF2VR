@@ -46,8 +46,10 @@ class QuestKey {
         event.ki.dwFlags=KEYEVENTF_SCANCODE|(down?0:KEYEVENTF_KEYUP);
         const bool sent=SendInput(1,&event,sizeof(event))==1;
         if(sent)held=down;
+#ifdef BF2VR_DIAGNOSTICS
         if(Runtime::questInputTrace && down)
             Logging::Log(std::format("[QUEST_INPUT] {} scan-code press {}",label,sent?"sent":"rejected"));
+#endif
     }
 public:
     QuestKey(WORD code,const char* name):key(code),label(name) {}
@@ -117,7 +119,9 @@ void SetQuestAim(bool aim) {
     event.mi.dwFlags=aim?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_RIGHTUP;
     const bool sent=SendInput(1,&event,sizeof(event))==1;
     if(sent)aimDown=aim;
+#ifdef BF2VR_DIAGNOSTICS
     if(Runtime::questInputTrace && sent)Logging::Log(aim?"[QUEST_INPUT] Mouse aim down":"[QUEST_INPUT] Mouse aim up");
+#endif
 }
 void UpdateQuestMenuAndAim() {
     const bool active=Runtime::enabled && OpenXRService::xrFocused &&
@@ -212,7 +216,6 @@ void MenuInput::Configure(bool value,float factor) {
     if(!value)visual=false;
     if(enabled.exchange(value)!=value)Logging::Log(value?"[MENU_INPUT] Scaled menus requested; waiting for verified pointer activity":"[MENU_INPUT] Native menu size/input restored");
 }
-bool MenuInput::GameCursorVisible() { return VisibleGameCursor(); }
 #ifndef BF2VR_MENU_INPUT_TEST
 void MenuInput::UpdateQuestPointer() {
     UpdateQuestMenuAndAim();
@@ -265,9 +268,11 @@ bool MenuInput::PhysicalCursor(float* values) {
 }
 float MenuInput::Scale() { return scale.load(); }
 void MenuInput::SetVisualActive(bool value) { visual=value; }
+#ifdef BF2VR_DIAGNOSTICS
 void MenuInput::Report() {
     static auto last=std::chrono::steady_clock::now();auto now=std::chrono::steady_clock::now();
     if(now-last<std::chrono::seconds(5))return;last=now;
     if(cursorReads||mouseMessages)Logging::Log(std::format("[MENU_INPUT] cursor_reads={} mouse_messages={} mapped={} visual_active={}",cursorReads.load(),mouseMessages.load(),mapped.load(),visual.load()));
 }
+#endif
 }

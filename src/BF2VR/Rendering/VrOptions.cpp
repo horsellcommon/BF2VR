@@ -23,6 +23,16 @@ constexpr std::array options{
     Option{L"Horizontal scale",L"HorizontalScale.txt",1.f,1.30f,.01f,Runtime::defaultHorizontalScale},
     Option{L"Recenter headset",nullptr,0.f,0.f,0.f,0.f}
 };
+#ifdef BF2VR_DIAGNOSTICS
+constexpr std::array effectLabels{L"Local reflections",L"Screen-space ray tracing",L"Motion blur",
+    L"TAA rejection factor",L"Lens distortion",L"Depth of field blur",L"Sky lighting",L"Outdoor lighting",L"Post-process AA"};
+static_assert(effectLabels.size()==std::size(Runtime::effects));
+std::atomic_bool effectsPage=false;
+bool Available(int i) {
+    if(i==Runtime::aaRow)return Runtime::aaAvailable;
+    return (i==1 || i==4 || i==5) ? Runtime::postAvailable.load() : Runtime::worldAvailable.load();
+}
+#endif
 constexpr UINT width=VrOptions::Width,height=VrOptions::Height;
 std::filesystem::path folder;
 std::atomic_bool visible=false;
@@ -47,9 +57,34 @@ float Value(int row) {
     }
 }
 bool RefreshTexture(ID3D11DeviceContext* context,int row) {
+#ifdef BF2VR_DIAGNOSTICS
+    const bool effects=effectsPage.load();
+    std::array<std::wstring,effectLabels.size()> lines;
+    const int count=static_cast<int>(effects?effectLabels.size():options.size());
+#else
     std::array<std::wstring,options.size()> lines;
+    constexpr int count=static_cast<int>(options.size());
+#endif
+    const int spacing=392/count;
+    row=std::clamp(row,0,count-1);
     std::wstring text;
-    for(int i=0;i<static_cast<int>(options.size());++i) {
+    const wchar_t* title=L"BF2VR OPTIONS";
+#ifdef BF2VR_DIAGNOSTICS
+    title=effects ? L"BF2VR EFFECTS    [Tab] Options" : L"BF2VR OPTIONS    [Tab] Effects";
+#endif
+    for(int i=0;i<count;++i) {
+#ifdef BF2VR_DIAGNOSTICS
+        if(effects) {
+            std::wstring state=L"Unavailable";
+            if(Available(i)) {
+                if(i==3)state=std::format(L"{:.2f}",Runtime::taaPercent.load()/100.f);
+                else state=Runtime::effects[i] ? L"Off" : L"Game default";
+            }
+            lines[i]=std::format(L"{}     {}",effectLabels[i],state);
+            text+=lines[i];
+            continue;
+        }
+#endif
         const auto value=Value(i);
         std::wstring display;
         switch(i) {
@@ -89,14 +124,14 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     RECT rect{0,0,width,height};
     auto brush=CreateSolidBrush(RGB(22,28,38));
     FillRect(dc,&rect,brush);DeleteObject(brush);
-    rect={16,65+row*49,width-16,110+row*49};
+    rect={16,65+row*spacing,width-16,61+(row+1)*spacing};
     brush=CreateSolidBrush(RGB(43,64,92));
     FillRect(dc,&rect,brush);DeleteObject(brush);
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,RGB(244,246,255));
-    TextOutW(dc,26,16,L"BF2VR OPTIONS",13);
-    for(int i=0;i<static_cast<int>(options.size());++i)
-        TextOutW(dc,28,70+i*49,lines[i].data(),static_cast<int>(lines[i].size()));
+    TextOutW(dc,26,16,title,lstrlenW(title));
+    for(int i=0;i<count;++i)
+        TextOutW(dc,28,70+i*spacing,lines[i].data(),static_cast<int>(lines[i].size()));
     constexpr wchar_t footer[]=L"Up/Down Select   Left/Right Change   R Reset   F7 Close";
     TextOutW(dc,25,476,footer,static_cast<int>(std::size(footer)-1));
     GdiFlush();
@@ -119,6 +154,23 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
         return true;
     }
     if(!visible)return false;
+#ifdef BF2VR_DIAGNOSTICS
+    if(key==VK_TAB) {
+        if(message==WM_KEYDOWN && !(flags&(1ll<<30))) {
+            effectsPage=!effectsPage.load();
+            selected=0;
+        }
+        return true;
+    }
+    if(effectsPage && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
+        const int i=selected;
+        if(message==WM_KEYDOWN && key!=VK_RETURN && (key=='R' || Available(i))) {
+            if(i==3) Runtime::taaPercent=key=='R'?100:std::clamp(Runtime::taaPercent.load()+(key==VK_LEFT?-25:25),0,100);
+            else Runtime::effects[i]=key=='R'?Runtime::defaultEffect(i):int(key==VK_LEFT);
+        }
+        return true;
+    }
+#endif
     if(key=='R') {
         const int row=selected;
         if(message==WM_KEYDOWN && !(flags&(1ll<<30)) && row<7)
@@ -128,8 +180,12 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     if(key!=VK_UP && key!=VK_DOWN && key!=VK_LEFT && key!=VK_RIGHT && key!=VK_RETURN)return false;
     if(message==WM_KEYUP)return true;
     const int row=selected;
+    int count=static_cast<int>(options.size());
+#ifdef BF2VR_DIAGNOSTICS
+    if(effectsPage)count=static_cast<int>(effectLabels.size());
+#endif
     if(key==VK_UP || key==VK_DOWN)
-        selected=(row+static_cast<int>(options.size())+(key==VK_UP?-1:1))%static_cast<int>(options.size());
+        selected=(row+count+(key==VK_UP?-1:1))%count;
     else if(key==VK_RETURN && row==7)recenter=true;
     else if((key==VK_LEFT || key==VK_RIGHT) && row<7)
         adjustment.store({row,key==VK_LEFT?-1:1});
@@ -192,6 +248,11 @@ bool VrOptions::Draw(ID3D11Device* device,ID3D11DeviceContext* context,
     }
 }
 void VrOptions::Shutdown() {
+#ifdef BF2VR_DIAGNOSTICS
+    effectsPage=false;selected=0;
+    Runtime::taaPercent=100;
+    for(int i=0;i<static_cast<int>(effectLabels.size());++i)Runtime::effects[i]=Runtime::defaultEffect(i);
+#endif
     visible=false;adjustment.store(Adjustment{});recenter=false;
     blitter.reset();texture.Reset();lastText.clear();
 }

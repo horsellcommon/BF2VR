@@ -1,6 +1,3 @@
-#include <MenuInput.h>
-#include <VrOptions.h>
-#include <QuestGamepad.h>
 // Copyright Ethan Porcaro
 
 // This program is free software: you can redistribute it and/or modify
@@ -27,6 +24,9 @@
 #include <unordered_map>
 #include <intrin.h>
 #include <format>
+#include <fstream>
+#include <iomanip>
+#include <vector>
 
 namespace BF2VR {
 namespace {
@@ -54,25 +54,125 @@ template<class T> T* SettingsObject(uintptr_t type,uintptr_t vtable) {
     }
     return nullptr;
 }
-void UpdateTaa(bool enable) {
-    if(!enable && !taa.owner)return;
+bool aaInactive=false;
+void ApplyEffects(WorldRenderSettings* world,bool enable) {
+    static VrEffectDefaults defaults;
+    static DisableEffect<bool> local,lens,sky,outdoor;
+    static DisableEffect<int32_t> dof;
+    static DisableEffect<float> strength;
+    // Verified registry type and vtable, expressed relative to the game image.
+    constexpr uintptr_t imageBase=0x140000000ULL;
+    constexpr uintptr_t postTypeRva=0x45ba400, postVtableRva=0x3108ae8;
+    static_assert(imageBase+postTypeRva==0x1445ba400ULL && imageBase+postVtableRva==0x143108ae8ULL);
+    const auto postType=GameAddress(imageBase+postTypeRva);
+    const auto postVtable=GameAddress(imageBase+postVtableRva);
+    auto* post=SettingsObject<PostEffects>(postType,postVtable);
+    // The post-process cache can be unpopulated during gameplay. Require a
+    // stable registry lookup in that case and reject conflicting cache entries.
+    const auto cachedPost=ReadWord(GameAddress(0x143d7d070));
+    if(cachedPost) {
+        if(reinterpret_cast<uintptr_t>(post)!=cachedPost)post=nullptr;
+    } else if(post && post!=SettingsObject<PostEffects>(postType,postVtable)) {
+        post=nullptr;
+    }
+    auto valid=[](const bool& field){return *reinterpret_cast<const unsigned char*>(&field)<=1;};
+    if(post && (!valid(post->screenSpaceRaytrace) || !valid(post->lensDistortion) ||
+        !std::isfinite(post->forceDofBlurFactor) || post->forceDofEnable < -1 || post->forceDofEnable>1))post=nullptr;
+    defaults.Update(world,post,enable,Runtime::effects[1]!=0,Runtime::effects[2]!=0);
+    auto off=[enable](int index){return enable && Runtime::effects[index].load()!=0;};
+    static AaOverride aa;
+    static int lastMode=-1;
+    Runtime::aaAvailable=aa.Update(world,enable && OpenXRService::aaOffPair) && enable;
+    aaInactive=Runtime::aaAvailable && world->postProcessAaMode==0;
+    if(Runtime::aaAvailable && lastMode!=world->postProcessAaMode) {
+        lastMode=world->postProcessAaMode;
+        Logging::Log(std::format("[AA] Post-process mode={} jitter count={}",lastMode,world->temporalAaJitterCount));
+    }
+    Runtime::worldAvailable=world && enable;
+    const bool available=post && enable;
+    static int previous=-1;
+    if(previous!=int(available)) {
+        previous=int(available);
+        Logging::Log(available ? "[VISUAL] Post-process controls available" : "[VISUAL] Post-process controls unavailable");
+    }
+    Runtime::postAvailable=available;
+    if(world) {
+        local.Update(world->localReflectionEnable,off(0));
+        sky.Update(world->skyLightingEnable,off(6));
+        outdoor.Update(world->outdoorLightEnable,off(7));
+    }
+    if(post) {
+        lens.Update(post->lensDistortion,off(4));
+        const bool noDof=off(5);
+        dof.Update(post->forceDofEnable,noDof);
+        strength.Update(post->forceDofBlurFactor,noDof);
+    }
+
+}
+void UpdateVisuals(bool enable) {
     auto* world=SettingsObject<WorldRenderSettings>(GameAddress(0x144552f10),GameAddress(0x143013a68));
-    const bool applied=taa.Update(world==WorldRenderSettings::GetInstance()?world:nullptr,enable);
+    if(world!=WorldRenderSettings::GetInstance())world=nullptr;
+    if(world) {
+        auto bytes=reinterpret_cast<const unsigned char*>(world);
+        if(bytes[0x573]>1 || bytes[0x1ac]>1 || bytes[0x1e8]>1 || bytes[0x510]>1 ||
+           !std::isfinite(world->aaDisocclusionFactor))world=nullptr;
+    }
+    ApplyEffects(world,enable);
+    const float desired=Runtime::taaPercent.load()/100.f;
+    const bool applied=taa.Update(world,enable,desired);
     if(Runtime::visualEnabled.exchange(applied)!=applied)
-        Logging::Log(applied?"[VISUAL] TAA rejection factor 1.0 active":"[VISUAL] TAA override inactive");
+        Logging::Log(applied?"[VISUAL] TAA rejection override active":"[VISUAL] TAA override inactive");
 }
 std::unordered_map<GameRenderSettings*, float> fovSnapshots;
 float appliedFov=Runtime::defaultCameraFov;
-struct ViewSnapshot { float aspect, width, height; };
-std::unordered_map<RenderView*, ViewSnapshot> viewSnapshots;
 CameraAnchor cameraAnchor;
+#ifdef BF2VR_DIAGNOSTICS
+struct PoseSample {
+    ULONGLONG tick;
+    uint64_t revision;
+    int eye;
+    bool tracked,reset;
+    Vec4 input,native,center,eyePos,output,forward;
+};
+std::vector<PoseSample> samples;
+bool tracing=false;
+#endif
 StartupLift startupLift;
 RenderView* anchorOwner=nullptr;
 Matrix4 hudNative{},hudEye{},hudProjection{},hudSourceProjection{};bool hudCameraValid=false,hudProjectionValid=false,hudTrial=false;
 }
 
+#ifdef BF2VR_DIAGNOSTICS
+void BF2Service::StartPoseTrace() {
+    std::lock_guard lock(Runtime::mutex);
+    samples.clear();
+    samples.reserve(16384);
+    tracing=true;
+}
+void BF2Service::SavePoseTrace(const std::filesystem::path& path) {
+    std::vector<PoseSample> rows;
+    {
+        std::lock_guard lock(Runtime::mutex);
+        tracing=false;
+        rows.swap(samples);
+    }
+    std::ofstream file(path);
+    file<<"tick,revision,eye,tracked,reset,inputX,inputY,inputZ,nativeX,nativeY,nativeZ,headX,headY,headZ,eyeX,eyeY,eyeZ,outX,outY,outZ,forwardX,forwardY,forwardZ\n"<<std::setprecision(9);
+    for(const auto& r:rows) {
+        file<<r.tick<<','<<r.revision<<','<<r.eye<<','<<r.tracked<<','<<r.reset;
+        for(auto v:{r.input,r.native,r.center,r.eyePos,r.output,r.forward})
+            file<<','<<v.x<<','<<v.y<<','<<v.z;
+        file<<'\n';
+    }
+    file.close();
+    Logging::Log(file ? std::format("[POSE] Saved {} camera samples",rows.size()) : "[POSE] Save failed");
+}
+#endif
+
 RenderView* BF2Service::PrepareCamera(RenderView* a2) {
+#ifdef BF2VR_DIAGNOSTICS
     Timing::Scope timing(Timing::CameraPrepare);
+#endif
     RenderView* toReturn = a2;
 
     std::lock_guard lock(Runtime::mutex);
@@ -104,7 +204,8 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     if (!cameraLogged) { Logging::Log("[BF2] Main camera transform override reached"); cameraLogged = true; }
     if (Runtime::poseEnabled) {
     if (Runtime::followCharacterCamera) {
-        if(anchorOwner!=a2) { cameraAnchor.Reset();anchorOwner=a2; }
+        const bool reset=anchorOwner!=a2;
+        if(reset) { cameraAnchor.Reset();anchorOwner=a2; }
         if(OpenXRService::RenderEye()==0 && startupLift.Sample(
             OpenXRService::xrFrameState.predictedDisplayTime*1e-9,headCenterMatrix.o.y,
             OpenXRService::poseTracked && OpenXRService::xrFocused)) {
@@ -113,13 +214,20 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
         }
         Matrix4 followed{};
         if(cameraAnchor.Apply(a2->transform,viewMatrix,headCenterMatrix,followed,Runtime::worldUnitsPerMeter.load())) {
-            a2->transform=followed;inGame=true;hudEye=followed;hudCameraValid=cameraAnchor.Native(hudNative);
+            hudCameraValid=cameraAnchor.Native(hudNative);
+#ifdef BF2VR_DIAGNOSTICS
+            if(tracing && samples.size()<16384 && hudCameraValid)
+                samples.push_back({GetTickCount64(),OpenXRService::poseRevision,OpenXRService::RenderEye(),
+                    OpenXRService::poseTracked,reset,a2->transform.o,hudNative.o,headCenterMatrix.o,
+                    viewMatrix.o,followed.o,followed.z});
+#endif
+            a2->transform=followed;hudEye=followed;
         } else hudCameraValid=false;
+#ifdef BF2VR_DIAGNOSTICS
     } else {
     a2->transform = viewMatrix;
 
     // Get player position if player is even in the game
-    bool soldierFound = false;
     GameContext* gameContext = GameContext::GetInstance();
     if (isValidPtr(gameContext)) {
         // Game context valid
@@ -139,18 +247,18 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
                         a2->transform.o.y += soldierPrediction->location.y - soldier->HeightOffset + 3.1f;
                         a2->transform.o.z += soldierPrediction->location.z;
 
-                        soldierFound = true;
                     }
                 }
             }
         }
     }
-    inGame = soldierFound;
+#endif
     }
     }
 
-    UpdateTaa(Runtime::cameraEnabled && !Runtime::desktopAuditOnly);
+    UpdateVisuals(Runtime::cameraEnabled && !Runtime::desktopAuditOnly);
 
+#ifdef BF2VR_DIAGNOSTICS
     if (!Runtime::poseEnabled || Runtime::followCharacterCamera) return toReturn;
     // Invalid or lost hand tracking must never drive the aimer.
     if (!ActionsService::handValid[1]) return toReturn;
@@ -200,63 +308,8 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     }
 
     // Aim was not set
+#endif
     return toReturn;
-}
-
-void BF2Service::BuildViews(RenderView* view) {
-    std::lock_guard lock(Runtime::mutex);
-    if (!Runtime::enabled || !Runtime::cameraEnabled || !OpenXRService::xrRunning || !OpenXRService::poseValid) return;
-
-    auto* renderer = GameRenderer::GetInstance();
-    if (!isValidPtr(renderer) || view != renderer->renderView || !isValidPtr(view)) return;
-    static bool projectionLogged = false;
-    if (!projectionLogged) { Logging::Log("[BF2] Main camera projection override reached"); projectionLogged = true; }
-    view->projectionMatrix = projMatrix;
-    view->orthoWidth = static_cast<float>(OpenXRService::swapchainWidth);
-    view->orthoHeight = static_cast<float>(OpenXRService::swapchainHeight);
-    view->aspectRatio = static_cast<float>(OpenXRService::swapchainWidth) / static_cast<float>(OpenXRService::swapchainHeight);
-}
-
-void BF2Service::GamepadUpdate(GamepadState* state) {
-    std::lock_guard lock(Runtime::mutex);
-    if(!Runtime::enabled || !OpenXRService::xrRunning || !OpenXRService::xrFocused || !isValidPtr(state)) {
-        return;
-    }
-    using Input=ActionsService;
-    const bool active=Input::walkValue.isActive || Input::lookValue.isActive ||
-        Input::triggerValue[0].isActive || Input::triggerValue[1].isActive ||
-        Input::stickClick[0].isActive || Input::stickClick[1].isActive ||
-        Input::jumpValue.isActive || Input::crouchValue.isActive ||
-        Input::leftAbilityValue.isActive || Input::rightAbilityValue.isActive || Input::gripValue[1].isActive;
-    const auto pressed=[](const XrActionStateBoolean& action){return action.isActive && action.currentState;};
-    if(!active)return;
-
-    const auto buttons=QuestGamepad::Buttons(pressed(Input::jumpValue),
-        pressed(Input::stickClick[0]),pressed(Input::leftAbilityValue),
-        pressed(Input::rightAbilityValue),pressed(Input::crouchValue));
-    if(Runtime::questInputTrace) {
-        static unsigned previous=0;
-        const unsigned trace=(Input::gripValue[0].isActive && Input::gripValue[0].currentState>.8f?1u:0u) |
-            (Input::gripValue[1].isActive && Input::gripValue[1].currentState>.8f?2u:0u) | ((state->bitmask&0x80)?4u:0u);
-        if(trace!=previous) {
-            previous=trace;
-            if(trace)Logging::Log(std::format("[QUEST_INPUT] Gamepad hook leftGrip={} rightGrip={} incomingB={}",
-                (trace&1)!=0,(trace&2)!=0,(trace&4)!=0));
-        }
-    }
-    state->bitmask=(state->bitmask&~QuestGamepad::Mask)|buttons;
-    state->A=(buttons&QuestGamepad::Jump)?1.f:0.f;
-    state->B=(buttons&QuestGamepad::Crouch)?1.f:0.f;
-    state->L3=(buttons&QuestGamepad::Sprint)?1.f:0.f;
-    state->LB=(buttons&QuestGamepad::LeftAbility)?1.f:0.f;
-    state->RB=(buttons&QuestGamepad::RightAbility)?1.f:0.f;
-    state->LT=0.f; // The Quest left trigger follows the mouse aim path.
-    state->RT=!MenuInput::GameCursorVisible() && !VrOptions::IsVisible() && Input::triggerValue[1].isActive?QuestGamepad::Trigger(Input::triggerValue[1].currentState):0.f;
-    const auto axis=[](const XrActionStateVector2f& stick)->Vec2 {
-        return stick.isActive?Vec2{QuestGamepad::Axis(stick.currentState.x),QuestGamepad::Axis(stick.currentState.y)}:Vec2{};
-    };
-    state->LeftThumb=axis(Input::walkValue);
-    state->RightThumb=Runtime::questNativeLook?axis(Input::lookValue):Vec2{};
 }
 
 namespace {
@@ -306,17 +359,31 @@ Matrix4* BF2Service::ProjectionOverride(RenderView* view, Matrix4* output, void*
         PrepareCamera(view);
         XrFovf nativeFov{};
         hudSourceProjection=*output;
+#ifdef BF2VR_DIAGNOSTICS
         Matrix4 trial{};
         const bool testing=OpenXRService::sourcePair && sourceTrial(*output,projMatrix,trial);
         const auto& submitted=testing ? trial : hudSourceProjection;
-        if (fovFromProjection(submitted,nativeFov)) OpenXRService::RecordNativeFov(nativeFov);
-        *output = testing ? trial : withXrFov(*output, projMatrix);
+        const bool validFov=fovFromProjection(submitted,nativeFov);
+        if(validFov)OpenXRService::RecordNativeFov(nativeFov);
+        const bool submitNative=validFov && Runtime::nativeSubmissionFov;
+        *output=testing ? trial : eyeProjection(hudSourceProjection,projMatrix,aaInactive,submitNative);
+        static bool lastNative=false;
+        const bool keepNative=aaInactive && submitNative && !testing;
+        if(keepNative!=lastNative) {
+            lastNative=keepNative;
+            Logging::Log(keepNative ? "[AA] Native projection retained for AA off" : "[AA] Standard projection restored");
+        }
         static bool previous=false;
         if(previous!=testing) {
             previous=testing;
             Logging::Log(std::format("[SOURCE] active={} native horizontal scale={:.4f} returned={:.4f}",testing,hudSourceProjection.x.x,output->x.x));
         }
         hudTrial=testing;
+#else
+        const bool validFov=fovFromProjection(*output,nativeFov);
+        if(validFov)OpenXRService::RecordNativeFov(nativeFov);
+        *output=eyeProjection(hudSourceProjection,projMatrix,aaInactive,validFov && Runtime::nativeSubmissionFov);
+#endif
         hudProjection=*output;hudProjectionValid=true;
         projectionRevision = OpenXRService::poseRevision;
         projectionEye = OpenXRService::RenderEye();
@@ -369,23 +436,14 @@ int BF2Service::Initialize() {
     // clips a 2704-high view inside a 1440-high desktop backbuffer.
     Logging::Log("[BF2] Native game viewport retained; XR dimensions used only for destination textures");
 
-    // No verified post-processing or gamepad callbacks on this build.
     Logging::Log("[BF2] VR TAA rejection enabled. Quest uses keyboard and mouse bindings.");
     return 0;
 }
 
 void BF2Service::RestoreVisualSettings() {
-    // Restore only the currently active view, just as for visual-setting owners.
-    auto* active = GameRenderer::GetInstance();
-    if (isValidPtr(active)) for (const auto& [view, original] : viewSnapshots) {
-        if (active->renderView == view && isValidPtr(view)) {
-            view->aspectRatio = original.aspect; view->orthoWidth = original.width; view->orthoHeight = original.height;
-        }
-    }
-    viewSnapshots.clear();
     // Keep pass-through hooks alive: callbacks may have entered before disable.
     for (const auto& [settings, original] : fovSnapshots) if (isValidPtr(GameRenderer::GetInstance()) && GameRenderer::GetInstance()->gameRenderSettings == settings && isValidPtr(settings) && settings->forceFov==appliedFov) settings->forceFov = original;
-    UpdateTaa(false);
+    UpdateVisuals(false);
     fovSnapshots.clear();
     auto* renderer = GameRenderer::GetInstance();
     if (isValidPtr(renderer) && isValidPtr(renderer->renderView))

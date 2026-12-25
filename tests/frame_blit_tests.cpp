@@ -1,5 +1,9 @@
+#include <Logging.h>
 #include <FrameBlitter.h>
 #include <EyeReadback.h>
+#ifdef BF2VR_DIAGNOSTICS
+#include <EyeStripTrace.h>
+#endif
 #include <DrawAudit.h>
 #include <HudTransform.h>
 #include <HudMenuGuard.h>
@@ -80,6 +84,51 @@ int main() {
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
             auto* rtv = target.Get(); context->OMSetRenderTargets(1, &rtv, nullptr);
             require(SUCCEEDED(blitter.Copy(input.Get(), desc.Format, target.Get(), 32, 16)), "scaled frame copy");
+#ifdef BF2VR_DIAGNOSTICS
+            {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width=32;td.Height=16;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+                td.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS;td.BindFlags=D3D11_BIND_RENDER_TARGET;
+                ComPtr<ID3D11Texture2D> xrTexture;
+                require(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&xrTexture)),"typeless XR resource");
+                D3D11_RENDER_TARGET_VIEW_DESC vd{};
+                vd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;vd.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+                ComPtr<ID3D11RenderTargetView> xrView;
+                require(SUCCEEDED(device->CreateRenderTargetView(xrTexture.Get(),&vd,&xrView)),"typed XR view");
+                const float greenFill[]={0,1,0,1};
+                context->ClearRenderTargetView(xrView.Get(),greenFill);
+                BF2VR::EyeStripTrace trace,afterPresent;
+                auto path=std::filesystem::temp_directory_path()/("bf2vr-strip-"+std::to_string(GetCurrentProcessId())+".bin");
+                auto postPath=path; postPath+=".after";
+                require(trace.Start(path) && afterPresent.Start(postPath),"start strip captures");
+                for(unsigned i=0;i<606;++i) {
+                    require(SUCCEEDED(trace.Sample(device.Get(),context.Get(),xrView.Get(),i%2,i,i%2,i,false)), "strip readback");
+                    const float black[]={0,0,0,1};
+                    context->ClearRenderTargetView(xrView.Get(),black);
+                    require(SUCCEEDED(afterPresent.SampleTexture(device.Get(),context.Get(),xrTexture.Get(),vd.Format,
+                            0,i,0,i+1,false)), "second sample in same frame");
+                    context->ClearRenderTargetView(xrView.Get(),greenFill);
+                    // Only the test waits. Flush alone can leave every staging slot busy on WARP.
+                    if(i==0) {
+                        BF2VR::EyePixels sync;
+                        require(SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),xrView.Get(),sync)),
+                                "wait for first test strip");
+                    } else if(i%4==0)context->Flush();
+                }
+                require(!trace.Active() && std::filesystem::file_size(path)>8,"strip capture drained");
+                std::ifstream captured(path,std::ios::binary);
+                captured.seekg(8+6*sizeof(uint64_t));
+                require(captured.get()==255,"typeless XR green strip");
+                captured.close();
+                require(!afterPresent.Active(),"post-Present capture drained");
+                std::ifstream post(postPath,std::ios::binary);
+                post.seekg(8+6*sizeof(uint64_t));
+                require(post.get()==0,"second capture independent of first and later writes");
+                post.close();
+                std::filesystem::remove(postPath);
+                std::filesystem::remove(path);
+            }
+#endif
             BF2VR::EyePixels diagnostic;
             require(SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),diagnostic)), "diagnostic texture readback");
             require(diagnostic.width==32 && diagnostic.height==16 && diagnostic.rgb.size()==32*16*3 && diagnostic.alpha.size()==32*16,
@@ -88,16 +137,20 @@ int main() {
             require(diagnostic.rgb[red]==255 && diagnostic.rgb[red+1]==0 && diagnostic.rgb[red+2]==0 &&
                     diagnostic.rgb[green]==0 && diagnostic.rgb[green+1]==255 && diagnostic.rgb[green+2]==0 && diagnostic.alpha[8*32+4]==255 && diagnostic.alpha[8*32+27]==255,
                     "diagnostic preserves pixel colours and row pitches");
+#ifdef BF2VR_DIAGNOSTICS
             const auto originalRed=diagnostic.rgb[(8*32+15)*3];
             require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1.f,nullptr,true)) &&
                 SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),diagnostic)) &&
                 diagnostic.rgb[(8*32+15)*3]<originalRed && diagnostic.rgb[red]==255 && diagnostic.rgb[green+1]==255,
                 "centre crop spreads the central transition over twice the pixels");
             require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16)), "restore full width");
+#endif
             const auto audit=BF2VR::SnapshotDraw(context.Get(),1,6,2);
-            require(audit.kind==1 && audit.count==6 && audit.instances==2 && audit.width==32 && audit.height==16 &&
-                    audit.viewport.TopLeftX==1 && audit.viewport.TopLeftY==2 && audit.viewport.Width==3 && audit.viewport.Height==4,
+            require(audit.kind==1 && audit.count==6 && audit.instances==2 && audit.width==32 && audit.height==16, "HUD discovery captures target dimensions");
+#ifdef BF2VR_DIAGNOSTICS
+            require(audit.viewport.TopLeftX==1 && audit.viewport.TopLeftY==2 && audit.viewport.Width==3 && audit.viewport.Height==4,
                     "draw audit captures actual target and viewport without rebinding");
+#endif
             UINT count = 1; D3D11_VIEWPORT restored{}; context->RSGetViewports(&count, &restored);
             require(count == 1 && restored.TopLeftX == 1 && restored.TopLeftY == 2 && restored.Width == 3 && restored.Height == 4, "viewport restored");
             D3D11_PRIMITIVE_TOPOLOGY topology{}; context->IAGetPrimitiveTopology(&topology);
@@ -117,33 +170,24 @@ int main() {
             context->Unmap(staging.Get(), 0);
             require(correct, "left/right pixels preserved while scaling and resizing source");
         }
-        D3D11_TEXTURE2D_DESC sharpDesc=desc;
-        sharpDesc.Width=8;sharpDesc.Height=4;sharpDesc.BindFlags=0;
-        std::array<unsigned,32> sharpPixels{};
-        for(unsigned i=0;i<sharpPixels.size();++i)
-            sharpPixels[i]=i%8<4?0x80606060:0x80a0a0a0;
-        D3D11_SUBRESOURCE_DATA sharpData{sharpPixels.data(),32,0};
-        ComPtr<ID3D11Texture2D> sharpInput;
-        require(SUCCEEDED(device->CreateTexture2D(&sharpDesc,&sharpData,&sharpInput)), "eye sharpening fixture");
-        auto copyEye=[&] {
-            require(SUCCEEDED(blitter.Copy(sharpInput.Get(),sharpDesc.Format,target.Get(),32,16)), "eye image scaling");
-            BF2VR::EyePixels pixels;
-            require(SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),pixels)), "eye image readback");
-            return pixels;
+        // Synthetic triple-buffer sequence. Raw repeats must never contaminate the other eye.
+        desc.Width=32;desc.Height=16;desc.BindFlags=0;
+        ComPtr<ID3D11Texture2D> stereo;
+        require(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&stereo)),"stereo fixture");
+        auto checkFrame=[&](int eye,unsigned value,unsigned expected) {
+            std::array<unsigned,512> frame{};
+            frame.fill(0xff000000u|value);
+            context->UpdateSubresource(stereo.Get(),0,nullptr,frame.data(),128,0);
+            require(SUCCEEDED(blitter.Copy(stereo.Get(),desc.Format,target.Get(),32,16,1.f,nullptr,false,eye)),"guarded copy");
+            BF2VR::EyePixels result;
+            require(SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),result)) &&
+                    result.rgb.front()==expected,"stale frame selection");
         };
-        const auto linearEye=copyEye();
-        require(SUCCEEDED(blitter.SetEyeSharpness(.35f)), "eye sharpening shader setup");
-        const auto sharpEye=copyEye();
-        require(sharpEye.rgb[(8*32+15)*3]<linearEye.rgb[(8*32+15)*3] &&
-                sharpEye.rgb[(8*32+16)*3]>linearEye.rgb[(8*32+16)*3] &&
-                sharpEye.alpha==linearEye.alpha,
-                "edge sharpening raises local contrast and preserves alpha");
-        require(*std::min_element(sharpEye.rgb.begin(),sharpEye.rgb.end())>=96 &&
-                *std::max_element(sharpEye.rgb.begin(),sharpEye.rgb.end())<=160,
-                "eye sharpening does not overshoot the source neighborhood");
-        require(FAILED(blitter.SetEyeSharpness(.51f)) && SUCCEEDED(blitter.SetEyeSharpness(0.f)),
-                "bounded sharpening and instant return to baseline");
-        require(copyEye().rgb==linearEye.rgb, "zero sharpening restores the original linear copy");
+        checkFrame(0,10,10);checkFrame(1,20,20);checkFrame(0,30,30);
+        checkFrame(1,10,20);checkFrame(0,20,30);
+        checkFrame(1,40,40);checkFrame(0,50,50);
+        checkFrame(0,20,20); // broken cadence resets history
+        checkFrame(1,50,50);checkFrame(0,50,50);checkFrame(1,50,50);
         D3D11_TEXTURE2D_DESC hdrDesc{};hdrDesc.Width=2;hdrDesc.Height=1;
         hdrDesc.MipLevels=hdrDesc.ArraySize=1;hdrDesc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;hdrDesc.SampleDesc.Count=1;
         const std::array<unsigned short,8> hdrPixels{0x3c00,0,0,0x3800,0,0x3c00,0,0};
@@ -430,7 +474,9 @@ float4 PS(Vertex v):SV_Target {float2 p=(v.uv-.5)/.5+.5;if(any(p<0)||any(p>1))re
         nativeUI[5]=nativeUI[8]=0;anchorOptions.aimEnabled=anchorOptions.worldEnabled=0;
         require(evaluatePlacement(32,32,anchorOptions)==reducedNative(),"unanchored geometry receives only the centered HUD scale");
         std::vector<unsigned char> untouchedUI;require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),context.Get(),nativeUIBuffer.Get(),untouchedUI)) && !memcmp(untouchedUI.data(),nativeUI.data(),sizeof(nativeUI)),"native UI source buffer remains unchanged");
+#ifdef BF2VR_DIAGNOSTICS
         require(BF2VR::Timing::stats[BF2VR::Timing::CopyGPU].count.load() > 0, "asynchronous GPU timestamp sample collected");
+#endif
         std::cout << "Frame blit pixel readback and pipeline restoration checks passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

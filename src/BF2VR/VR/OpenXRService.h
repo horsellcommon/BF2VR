@@ -18,6 +18,7 @@
 #include <array>
 #include <vector>
 #include <FrameCycle.h>
+#include <Runtime.h>
 #include <atomic>
 namespace BF2VR {
 class OpenXRService {
@@ -26,6 +27,7 @@ class OpenXRService {
     static void HandleStates();
     static void UpdatePose();
     static void RecordNativeFov(const XrFovf& fov);
+    static inline bool aaOffPair=Runtime::defaultEffect(Runtime::aaRow)!=0;
     static inline bool focusPair=false;
     static inline bool sourcePair=false;
     static int RenderEye() { return cycle.eye; }
@@ -42,16 +44,12 @@ class OpenXRService {
     static inline bool xrRunning = false, xrFocused = false, xrExiting = false;
     static inline bool poseTracked = false;
     static inline bool poseValid = false;
-    static inline bool uiLayerEnabled = true;
     static inline std::atomic_bool renderReady = false;
     static inline int swapchainWidth = 0, swapchainHeight = 0;
  private:
     static bool DestroySwapchains();
     static bool DestroyChain(XrSwapchain& chain,std::vector<ID3D11RenderTargetView*>& views);
     static bool CreateChain(int width,int height,XrSwapchain& chain,std::vector<ID3D11RenderTargetView*>& views);
-    static void ApplyProjectionScale();
-    static inline double maxProjectionScale=1.0;
-    static inline float attemptedScale=1.f;
     static inline int64_t swapchainFormat=0;
     static inline XrSpace optionsSpace=XR_NULL_HANDLE;
     static inline bool optionsDrawn=false;

@@ -239,6 +239,14 @@ static inline bool fovFromProjection(const Matrix4& matrix, XrFovf& fov) {
     return true;
 }
 
+// Without temporal resolve, keep Frostbite's generated framing when the
+// compositor receives that same FOV. Per-eye translation is still applied.
+static inline Matrix4 eyeProjection(const Matrix4& native,const Matrix4& xr,
+                                   bool aaOff,bool submitNative) {
+    return aaOff && submitNative ? native : withXrFov(native,xr);
+}
+
+#ifdef BF2VR_DIAGNOSTICS
 // Narrow only a wide, centred gameplay projection. Keep the vertical
 // framing, depth and W terms. Cover both eye tangents with a small margin.
 static inline bool sourceTrial(const Matrix4& native, const Matrix4& eye, Matrix4& result) {
@@ -254,6 +262,7 @@ static inline bool sourceTrial(const Matrix4& native, const Matrix4& eye, Matrix
     result.x.x=1.f/halfWidth;
     return true;
 }
+#endif
 
 // Converts quats to euler for the Aiming function
 static inline Vec3 eulerFromQuat(Vec4 q) {

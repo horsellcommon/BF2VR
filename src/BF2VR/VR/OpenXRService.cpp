@@ -75,18 +75,7 @@ int OpenXRService::Initialize() {
     hudWidth=configs[0].recommendedImageRectWidth;
     hudHeight=configs[0].recommendedImageRectHeight;
     if(hudWidth<=0 || hudHeight<=0)return -1;
-    maxProjectionScale=std::min({double(Runtime::maxXrProjectionScale),
-        double(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)/hudWidth,
-        double(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)/hudHeight});
-    for(const auto& view:configs) {
-        maxProjectionScale=std::min({maxProjectionScale,double(view.maxImageRectWidth)/hudWidth,
-            double(view.maxImageRectHeight)/hudHeight});
-    }
-    maxProjectionScale=std::max(1.0,maxProjectionScale);
-    attemptedScale=Runtime::xrProjectionScale;
-    const double scale=std::min<double>(attemptedScale,maxProjectionScale);
-    swapchainWidth=static_cast<int>(hudWidth*scale);
-    swapchainHeight=static_cast<int>(hudHeight*scale);
+    swapchainWidth=hudWidth; swapchainHeight=hudHeight;
     if (!Check(xrEnumerateSwapchainFormats(xrSession, 0, &count, nullptr), "count formats") || count == 0) return -1;
     std::vector<int64_t> formats(count);
     if (!Check(xrEnumerateSwapchainFormats(xrSession, count, &count, formats.data()), "get formats")) return -1;
@@ -96,22 +85,7 @@ int OpenXRService::Initialize() {
     }
     if (!format) { Logging::Log("[OpenXR] No supported RGBA swapchain format"); return -1; }
     swapchainFormat=format;
-    auto createSwapchains=[&] {
-        for(int i=0;i<3;++i) {
-            if(!CreateChain(i==2?hudWidth:swapchainWidth,i==2?hudHeight:swapchainHeight,
-                swapchains[i],targets[i]))return false;
-        }
-        return true;
-    };
-    if(!createSwapchains()) {
-        if((swapchainWidth==hudWidth && swapchainHeight==hudHeight) || !DestroySwapchains())return -1;
-        Logging::Log("[OpenXR] Larger projection images unavailable; retrying recommended size");
-        swapchainWidth=hudWidth;
-        swapchainHeight=hudHeight;
-        if(!createSwapchains())return -1;
-    }
-    Logging::Log(std::format("[OpenXR] Projection request {:.2f}x; recommended {}x{}, allocated {}x{} per eye",
-        attemptedScale,hudWidth,hudHeight,swapchainWidth,swapchainHeight));
+    for(int i=0;i<3;++i) if(!CreateChain(swapchainWidth,swapchainHeight,swapchains[i],targets[i]))return -1;
     XrReferenceSpaceCreateInfo spaceInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     spaceInfo.poseInReferenceSpace.orientation.w = 1;
     spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
@@ -131,6 +105,7 @@ int OpenXRService::Initialize() {
 bool OpenXRService::CreateChain(int width,int height,XrSwapchain& chain,std::vector<ID3D11RenderTargetView*>& views) {
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     info.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    if(&chain!=&swapchains[2])info.usageFlags|=XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
     info.format=swapchainFormat;info.width=width;info.height=height;
     info.arraySize=info.faceCount=info.mipCount=info.sampleCount=1;
     if(!Check(xrCreateSwapchain(xrSession,&info,&chain),"create swapchain"))return false;
@@ -148,27 +123,6 @@ bool OpenXRService::CreateChain(int width,int height,XrSwapchain& chain,std::vec
         views.push_back(target);
     }
     return true;
-}
-
-void OpenXRService::ApplyProjectionScale() {
-    const float requested=Runtime::xrProjectionScale;
-    if(requested==attemptedScale)return;
-    attemptedScale=requested;
-    const double scale=std::min<double>(requested,maxProjectionScale);
-    const int width=static_cast<int>(hudWidth*scale),height=static_cast<int>(hudHeight*scale);
-    if(width==swapchainWidth && height==swapchainHeight)return;
-
-    std::array<XrSwapchain,2> next{};
-    std::array<std::vector<ID3D11RenderTargetView*>,2> nextViews;
-    if(CreateChain(width,height,next[0],nextViews[0]) && CreateChain(width,height,next[1],nextViews[1])) {
-        for(int i=0;i<2;++i) {
-            std::swap(next[i],swapchains[i]);
-            std::swap(nextViews[i],targets[i]);
-        }
-        swapchainWidth=width;swapchainHeight=height;
-        Logging::Log(std::format("[OpenXR] Live projection size {}x{} per eye",width,height));
-    } else Logging::Log("[OpenXR] Projection resize rejected; keeping active eye images");
-    for(int i=0;i<2;++i)DestroyChain(next[i],nextViews[i]);
 }
 
 void OpenXRService::HandleStates() {
@@ -229,7 +183,6 @@ bool OpenXRService::Release(int chain) {
 bool OpenXRService::PrepareDraw() {
     if (!xrRunning || xrExiting) return false;
     if (!cycle.begun) {
-        ApplyProjectionScale();
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO}; xrFrameState = {XR_TYPE_FRAME_STATE};
         XrResult waitResult;
         { Timing::Scope timer(Timing::WaitFrame); waitResult = xrWaitFrame(xrSession, &wait, &xrFrameState); }
@@ -248,6 +201,7 @@ bool OpenXRService::PrepareDraw() {
             (state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT);
         if (xrFocused) ActionsService::SyncActions(); else ActionsService::ResetInput();
         if (!shouldRender || !poseValid) { EndFrame(false); return false; }
+#ifdef BF2VR_DIAGNOSTICS
         // Preserve the actual tracking centre and both swapchains. Change only
         // the rendered eye and its matching submission pose for a complete pair.
         static bool repeating=false;
@@ -257,18 +211,13 @@ bool OpenXRService::PrepareDraw() {
             Logging::Log(repeating ? "[HISTORY] Repeating left view" : "[HISTORY] Stereo restored");
         }
         repeatPair=repeating;
+#endif
         if (!Acquire(2)) { xrExiting = true; return false; }
         const float transparent[4]{};
         D3DService::pContext->ClearRenderTargetView(UITarget(), transparent);
         hud = {XR_TYPE_COMPOSITION_LAYER_QUAD}; hud.space = xrSpace;
         hud.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         hud.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        hud.pose = views[0].pose;
-        Vec3 position{hud.pose.position.x, hud.pose.position.y, hud.pose.position.z};
-        auto orientation = hud.pose.orientation;
-        Vec3 offset = rotateAround({.25f, .2f, -1.f}, {}, -eulerFromQuat({orientation.x, orientation.y, orientation.z, orientation.w}).y);
-        hud.pose.position = {position.x + offset.x, position.y + offset.y, position.z + offset.z};
-        hud.size = {1.f, static_cast<float>(hudHeight) / hudWidth};
         hud.subImage.swapchain = swapchains[2]; hud.subImage.imageRect.extent = {hudWidth, hudHeight};
         const int panelWidth=std::min(hudWidth,static_cast<int>(VrOptions::Width));
         const int panelHeight=std::min(hudHeight,static_cast<int>(VrOptions::Height));
@@ -284,6 +233,9 @@ bool OpenXRService::PrepareDraw() {
     if (!cycle.acquired) {
         if (!Acquire(cycle.eye)) { xrExiting = true; return false; }
         cycle.acquired = true;
+        // Keep both eyes on the same projection path.
+        if(cycle.eye==0)aaOffPair=Runtime::effects[Runtime::aaRow].load()!=0;
+#ifdef BF2VR_DIAGNOSTICS
         if(cycle.eye==0) {
             const bool source=Runtime::sourceTest && !repeatPair && Runtime::nativeSubmissionFov &&
                 !Runtime::swapCapturedEyes && Runtime::cameraEnabled && Runtime::projectionEnabled;
@@ -301,6 +253,7 @@ bool OpenXRService::PrepareDraw() {
             if(focus!=focusPair) Logging::Log(focus ? "[COPY] Centre half active" : "[COPY] Full width restored");
             focusPair=focus;
         }
+#endif
         nativeFovValid[cycle.eye]=false;
         auto& projection = projectionViews[cycle.eye]; projection = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
         projection.pose = views[repeatPair ? 0 : cycle.eye].pose; projection.fov = views[repeatPair ? 0 : cycle.eye].fov;
@@ -357,6 +310,7 @@ bool OpenXRService::EndFrame(bool submit) {
             Logging::Log(std::format("[WIDTH] Horizontal scale {:.3f}",scale));
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     if(submit && focusPair) {
         // Map the middle half of the original ray interval to the whole texture.
         // Apply even on metadata fallback so the copy and submitted rays agree.
@@ -396,12 +350,13 @@ bool OpenXRService::EndFrame(bool submit) {
     // compositor pose/FOV and the original acquire/release ownership.
     for (int eye = 0; eye < 2; ++eye)
         projectionViews[eye].subImage.swapchain = swapchains[Runtime::swapCapturedEyes ? 1-eye : eye];
+#endif
     XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     projection.space = xrSpace; projection.viewCount = 2; projection.views = projectionViews.data();
     const XrCompositionLayerBaseHeader* layers[]{reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection), reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hud)};
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.displayTime = xrFrameState.predictedDisplayTime; info.environmentBlendMode = blendMode;
-    info.layerCount = submit && shouldRender && poseValid ? ((uiLayerEnabled || optionsDrawn) ? 2 : 1) : 0; info.layers = layers;
+    info.layerCount = submit && shouldRender && poseValid ? (optionsDrawn ? 2 : 1) : 0; info.layers = layers;
     XrResult endResult;
     { Timing::Scope timer(Timing::EndXRFrame); endResult = xrEndFrame(xrSession, &info); }
     bool ok = Check(endResult, "end frame");

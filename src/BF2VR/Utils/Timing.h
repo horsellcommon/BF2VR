@@ -8,6 +8,7 @@
 namespace BF2VR {
 struct Timing {
     enum Tag { LockWait, GameGap, CopyCPU, CopyGPU, WaitFrame, AcquireImage, WaitImage, EndXRFrame, DesktopPresent, CameraPrepare, Count };
+#ifdef BF2VR_DIAGNOSTICS
     struct Stat { std::atomic_uint64_t count{0}, total{0}, maximum{0}; };
     static inline std::array<Stat, Count> stats{};
     using Clock = std::chrono::steady_clock;
@@ -39,5 +40,9 @@ struct Timing {
                 static_cast<double>(total)/n/1e6, static_cast<double>(max)/1e6));
         }
     }
+#else
+    using Clock = std::chrono::steady_clock;
+    struct Scope { explicit Scope(Tag) {} };
+#endif
 };
 }

@@ -12,6 +12,7 @@
 void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 int main() {
     try {
+#ifdef BF2VR_DIAGNOSTICS
         {
             const auto wide=fromFOV(-1.26f,1.26f,.9163f,-.9163f);
             const auto left=fromFOV(-.94248f,.69813f,.76794f,-.95993f);
@@ -25,6 +26,7 @@ int main() {
                 std::abs(f.angleUp-.9163f)<1e-5f,"trial covers both eyes");
             require(!sourceTrial(left,right,b) && !sourceTrial(fromFOV(-.89f,.89f,.48f,-.48f),left,b),"skip asymmetric or startup view");
         }
+#endif
         for(bool leftFirst:{true,false}) {
             BF2VR::QuestTriggers triggers;
             auto tick=[&](int mask,uint64_t t){return triggers.Update(true,mask&1?1.f:0.f,mask&2?1.f:0.f,t);};
@@ -95,6 +97,20 @@ int main() {
         const float left=-.9f, right=.65f, up=.8f, down=-.7f;
         auto xr = fromFOV(left,right,up,down);
         auto adapted = withXrFov(native, xr);
+        const auto square=fromFOV(-.9163f,.9163f,.9163f,-.9163f);
+        for(float side:{-1.f,1.f}) {
+            auto eye=xr;
+            eye.z.x*=side;
+            const auto off=eyeProjection(square,eye,true,true);
+            XrFovf f{};
+            require(fovFromProjection(off,f) && std::abs(f.angleUp-.9163f)<1.e-5f &&
+                    std::abs(f.angleDown+.9163f)<1.e-5f && off.z.x==0 && off.z.y==0 &&
+                    off.x.x==square.x.x && off.z.z==square.z.z && off.o.z==square.o.z,
+                    "AA off retains centred 105 degree framing and depth for both eyes");
+            for(auto other:{eyeProjection(square,eye,false,true),eyeProjection(square,eye,true,false)})
+                require(other.z.x==eye.z.x && other.z.y==eye.z.y && other.x.x==eye.x.x &&
+                        other.y.y==eye.y.y,"TAA and headset FOV fallback retain asymmetric projection");
+        }
         require(adapted.z.z == native.z.z && adapted.o.z == native.o.z &&
                 adapted.z.w == native.z.w && adapted.o.w == native.o.w,
                 "XR FOV preserves native depth and homogeneous W");
@@ -211,13 +227,7 @@ int main() {
         auto offset = rotateAround({.25f,.2f,-1.f}, {}, 0);
         require(offset.x == .25f && offset.y == .2f && offset.z == -1.f, "relative HUD offset");
         using Pad=BF2VR::QuestGamepad;
-        require(Pad::Buttons(true,true,true,true,true)==Pad::Mask,
-                "Quest jump, sprint, crouch and both abilities reach the gamepad");
-        require(Pad::Buttons(false,false,false,false,true)==Pad::Crouch &&
-                Pad::Buttons(false,false,true,true,false)==(Pad::LeftAbility|Pad::RightAbility),
-                "B crouches and X plus Y still sends the middle ability chord");
-        require(Pad::Buttons(false,false,false,false,false)==0 &&
-                Pad::Trigger(.6f)==.6f && Pad::Trigger(-1.f)==0.f && Pad::Trigger(2.f)==1.f &&
+    require(
                 Pad::Axis(-.6f)==-.6f && Pad::Axis(std::numeric_limits<float>::quiet_NaN())==0.f,
                 "Quest analog controls retain valid values and sanitize invalid input");
         BF2VR::QuestHold perspective;

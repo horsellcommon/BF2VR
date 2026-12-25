@@ -26,7 +26,11 @@
 #include <format>
 #include <DxgiProbe.h>
 #include <Timing.h>
+#ifdef BF2VR_DIAGNOSTICS
 #include <EyeReadback.h>
+#include <EyeStripTrace.h>
+#include <RotationTrace.h>
+#endif
 #include <fstream>
 #include <DrawAudit.h>
 #include <HudTransform.h>
@@ -35,24 +39,32 @@
 #include <MenuInput.h>
 #include <MenuShader.h>
 #include <HudStartup.h>
+#ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
+#endif
 #include <UiAnchorTransform.h>
 namespace BF2VR {
 namespace {
 SafetyHookInline deferredDrawHook,deferredIndexedHook,deferredIndexedInstancedHook,deferredInstancedHook,deferredResourcesHook;
 void RecordDraw(ID3D11DeviceContext*,unsigned,unsigned,unsigned);
 void TrackHudResources(ID3D11DeviceContext*,UINT,UINT,ID3D11ShaderResourceView* const*);
+#ifdef BF2VR_DIAGNOSTICS
 std::filesystem::path captureDirectory;
 bool capturePending=false;
+EyeStripTrace eyeTrace,sourceTrace,rotatedTrace;
+RotationTrace rotation;
+#endif
 std::atomic_bool auditActive=false;
 bool auditPending=false;
 bool startupSelection=false;
 bool autoHudDiscovery=false;
 unsigned startupFrames=0;
 HudStartupSelection startupConfirmation;
-unsigned auditMethods=0;
+unsigned auditMethods=0, auditDrawCount=0;
+#ifdef BF2VR_DIAGNOSTICS
 std::filesystem::path auditFile;
+#endif
 std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> selectableSurfaces;
 Microsoft::WRL::ComPtr<ID3D11Resource> selectedHudResource;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> selectedHudTarget;
@@ -66,8 +78,11 @@ bool hudHookReady=false;
 thread_local bool insideHudTransform=false;
 std::array<bool,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> hudSlots{};
 std::atomic_bool hudMayBeBound=false;
+#ifdef BF2VR_DIAGNOSTICS
 std::filesystem::path hudPreviewFile;
+#endif
 struct HudProcessingGuard { HudProcessingGuard(){insideHudTransform=true;}~HudProcessingGuard(){insideHudTransform=false;} };
+#ifdef BF2VR_DIAGNOSTICS
 void SaveHudPreview() {
     if(hudPreviewFile.empty() || !Runtime::desktopAuditOnly)return;
     auto file=hudPreviewFile;hudPreviewFile.clear();EyePixels pixels;
@@ -82,6 +97,7 @@ void SaveHudPreview() {
     if(!rgb || !alpha)throw std::runtime_error("HUD preview write failed");
     Logging::Log(std::format("[HUD_TRANSFORM] Preview saved {}; nonzero alpha pixels={}",rgbFile.string(),std::count_if(pixels.alpha.begin(),pixels.alpha.end(),[](auto x){return x!=0;})));
 }
+#endif
 HudMenuGuard hudMenuGuard;
 uint64_t uiPlacementFrame=0,uiCursorFrame=~0ull;
 uint64_t lastHudProducer=0,lastHudBinding=0,nextHudDiscovery=0;
@@ -173,9 +189,11 @@ template<class Draw> void ExecuteHudDraw(ID3D11DeviceContext* context,Draw&& dra
             HudDrawBinding binding;const HRESULT hr=binding.Prepare(context,*processor,selectedHudResource.Get(),slot,overlayReady?hudOverlayView.Get():nullptr);
             if(hr==S_FALSE)continue;
             if(FAILED(hr)) { hudEnabled=false;MenuInput::SetVisualActive(false);Logging::Log("[HUD_TRANSFORM] Draw preparation failed; native HUD retained",static_cast<int>(hr));break; }
+#ifdef BF2VR_DIAGNOSTICS
             if(!menuMode)SaveHudPreview();
             static auto last=Timing::Clock::time_point{};static unsigned draws=0;++draws;
             if(Timing::Clock::now()-last>=std::chrono::seconds(5)) { last=Timing::Clock::now();Logging::Log(std::format("[HUD_TRANSFORM] Consumer draws processed={} since previous report",draws));draws=0; }
+#endif
             issued=true;draw();MenuInput::SetVisualActive(menuMode);return;
         }
         issued=true;draw();
@@ -216,10 +234,14 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
     const bool worldLayer=auxiliary && scene && auxVertex && transformVertex && UiAnchorTransform::WorldLayer(constantCounts[1],constantCounts[2],strides[1],strides[2]);
     const bool aimCandidate=UiAnchorTransform::AimLayer(worldLayer,count,stride);
     if((worldLayer || aimCandidate) && !uiFrameAimValid) {
+#ifdef BF2VR_DIAGNOSTICS
         if(Runtime::desktopAuditOnly) {uiFrameAim={Runtime::hudTestAimX.load(),Runtime::hudTestAimY.load()};uiFrameAimValid=true;}
-        else {
+        else
+#endif
+        {
             uiFrameAimValid=BF2Service::HudAim(uiFrameAim);
             uiFrameReproject=Runtime::hudMarkerReprojection && BF2Service::HudReprojection(uiFrameMapping);
+#ifdef BF2VR_DIAGNOSTICS
             static auto last=Timing::Clock::time_point{};
             const auto now=Timing::Clock::now();
             if(now-last>=std::chrono::seconds(5)) {
@@ -227,6 +249,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
                 Logging::Log(std::format("[HUD_ANCHOR] Aim valid={} NDC=({:.3f},{:.3f}) marker reprojection={}",
                     uiFrameAimValid,uiFrameAim.x,uiFrameAim.y,uiFrameReproject));
             }
+#endif
         }
     }
     if(worldLayer && Runtime::hudMarkerReprojection && !uiFrameReproject && !Runtime::desktopAuditOnly) {draw();return;}
@@ -299,10 +322,14 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
 }
 
 thread_local bool insideNativeDraw=false;
-template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,unsigned first,Draw&& original) {
+template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,[[maybe_unused]] unsigned first,Draw&& original) {
     if(!Runtime::enabled || insideNativeDraw) {original();return;}
     struct Guard {Guard(){insideNativeDraw=true;}~Guard(){insideNativeDraw=false;}} guard;
+#ifdef BF2VR_DIAGNOSTICS
+    if(rotation.active.load(std::memory_order_relaxed))
+        (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
+#endif
     RecordDraw(context,kind,count,instances);
     ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,original);});
 }
@@ -321,8 +348,11 @@ void DeferredInstanced(ID3D11DeviceContext* ctx,UINT count,UINT instances,UINT s
 void DeferredResources(ID3D11DeviceContext* ctx,UINT first,UINT count,ID3D11ShaderResourceView* const* views) {
     TrackHudResources(ctx,first,count,views);deferredResourcesHook.unsafe_call<void>(ctx,first,count,views);
 }
+#ifdef BF2VR_DIAGNOSTICS
 std::vector<DrawSnapshot> auditRows;
+#endif
 std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> auditSurfaces;
+#ifdef BF2VR_DIAGNOSTICS
 void SaveAuditSurfaces() {
     if(auditSurfaces.empty())return;
     FrameBlitter convert;
@@ -362,12 +392,19 @@ void SaveAuditSurfaces() {
     }
     Logging::Log("[HUD_AUDIT] Candidate surfaces saved to "+folder.string()+"; colour-clipped previews, not final HUD classification");
 }
+#endif
 void RecordDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances) {
     if(insideHudTransform || !auditActive || context!=D3DService::pContext)return;
     std::lock_guard lock(Runtime::mutex);
-    if(Runtime::enabled && auditActive && auditRows.size()<8192) {
-        const auto row=SnapshotDraw(context,kind,count,instances);auditRows.push_back(row);
+    if(Runtime::enabled && auditActive && auditDrawCount<8192) {
+        ++auditDrawCount;
+        const auto row=SnapshotDraw(context,kind,count,instances);
+#ifdef BF2VR_DIAGNOSTICS
+        auditRows.push_back(row);
+#endif
+#ifdef BF2VR_DIAGNOSTICS
         if(Runtime::desktopAuditOnly)MarkerCameraAudit::Draw(context,row.width,row.height,row.depth,row.blend);
+#endif
         if(!row.depth && row.blend && row.width>=640 && row.height>=480 && auditSurfaces.size()<8) {
             Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;context->OMGetRenderTargets(1,&target,nullptr);
             bool seen=false;for(const auto& saved:auditSurfaces)seen |= saved.Get()==target.Get();
@@ -405,8 +442,9 @@ void FinishDrawAudit() {
             nextHudDiscovery=uiPlacementFrame+30;
             Logging::Log("[HUD_STARTUP] UI target not uniquely confirmed; waiting for a stable target");
         } else auditPending=true;
-        auditRows.clear();auditSurfaces.clear();return;
+        auditSurfaces.clear();return;
     }
+#ifdef BF2VR_DIAGNOSTICS
     try {
         std::ofstream file(auditFile);
         file << "order,kind,count,instances,ps,vs,rtv,width,height,depth,blend,vx,vy,vw,vh\n";
@@ -428,9 +466,12 @@ void FinishDrawAudit() {
         selectableSurfaces=auditSurfaces;
         Logging::Log(std::format("[HUD_AUDIT] Saved {} draw records (limit8192), methods mask={}, file={}; ignore capture timing",auditRows.size(),auditMethods,auditFile.string()));
     } catch(const std::exception& e) { Logging::Log(std::string("[HUD_AUDIT] Failed: ")+e.what()); }
-    auditRows.clear();auditSurfaces.clear();
+#endif
+    auditSurfaces.clear();
 }
+#ifdef BF2VR_DIAGNOSTICS
 unsigned captureMask=0;
+#endif
 void* ResolveLocalJumpStub(void* target) {
     HMODULE originalModule = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -515,7 +556,7 @@ void D3DService::ConfigureStartupHud(const std::string& shader) {
     if(auditMethods==15 && hudHookReady) {
         autoHudDiscovery=!Runtime::desktopAuditOnly;
         startupSelection=true;startupFrames=0;startupConfirmation={};auditPending=true;
-        Logging::Log("[HUD_STARTUP] Automatic 25% HUD/menu preset; discovering current UI target");
+        Logging::Log("[HUD_STARTUP] Automatic HUD/menu preset; discovering current UI target");
     } else Logging::Log("[HUD_STARTUP] Required draw hooks unavailable; native UI retained");
 }
 void D3DService::SelectHudSurface(int index) {
@@ -541,9 +582,11 @@ void D3DService::EnableHudTransform(bool enable) {
     if(!enable)MenuInput::SetVisualActive(false);
     if(hudEnabled.exchange(enable)!=enable)Logging::Log(enable ? "[HUD_TRANSFORM] Enabled for selected texture; no CPU readback" : "[HUD_TRANSFORM] Disabled; native bindings retained");
 }
+#ifdef BF2VR_DIAGNOSTICS
 void D3DService::RequestHudPreview(const std::filesystem::path& file) {
     if(Runtime::desktopAuditOnly)hudPreviewFile=file;
 }
+#endif
 namespace {
 void TrackHudResources(ID3D11DeviceContext* context,UINT first,UINT count,ID3D11ShaderResourceView* const* views) {
     if(!insideHudTransform && context==D3DService::pContext && Runtime::enabled && hudEnabled && views &&
@@ -587,6 +630,7 @@ void D3DService::IndexedInstancedDetour(ID3D11DeviceContext* context,UINT count,
 void D3DService::InstancedDetour(ID3D11DeviceContext* context,UINT count,UINT instances,UINT start,UINT first) {
     DispatchUiDraw(context,3,count,instances,start,0,first,[&]{instancedHook.unsafe_call<void>(context,count,instances,start,first);});
 }
+#ifdef BF2VR_DIAGNOSTICS
 void D3DService::RequestHudAudit(const std::filesystem::path& file) {
     if(!auditMethods) { Logging::Log("[HUD_AUDIT] No draw audit hooks available");return; }
     if(auditActive || auditPending) { Logging::Log("[HUD_AUDIT] Capture already pending");return; }
@@ -595,29 +639,30 @@ void D3DService::RequestHudAudit(const std::filesystem::path& file) {
     auditFile=file;auditPending=true;
     Logging::Log("[HUD_AUDIT] One-frame draw-state audit requested; drawing unchanged");
 }
-void D3DService::OnUIDraw() {
-    std::lock_guard lock(Runtime::mutex);
-    if (!Runtime::enabled || !OpenXRService::xrRunning) return;
-    if (auto* target = OpenXRService::UITarget()) {
-        if (!uiTargetsSaved) {
-            pContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedUI, &savedDepth);
-            uiTargetsSaved = true;
-        }
-        pContext->OMSetRenderTargets(1, &target, nullptr);
+#endif
+#ifdef BF2VR_DIAGNOSTICS
+void D3DService::RequestEyeTrace(const std::filesystem::path& file) {
+    if(eyeTrace.Active() || sourceTrace.Active() || rotatedTrace.Active())return;
+    auto sourceFile=file.parent_path()/(L"Source-"+file.filename().wstring());
+    if(!eyeTrace.Start(file) || !sourceTrace.Start(sourceFile)) {
+        eyeTrace.Stop();sourceTrace.Stop();
+        Logging::Log("[EYE_TRACE] Cannot start paired trace");
+        return;
     }
-}
-void D3DService::RestoreUITargets() {
-    if (!uiTargetsSaved) return;
-    pContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedUI, savedDepth);
-    for (auto*& view : savedUI) { if (view) view->Release(); view = nullptr; }
-    if (savedDepth) savedDepth->Release();
-    savedDepth = nullptr; uiTargetsSaved = false;
+    const bool wait=DeleteFileW((file.parent_path()/L"WaitBeforeCopy.flag").c_str())!=FALSE;
+    if(!rotation.Start(file.parent_path()/(L"Rotation-"+file.stem().wstring()+L".csv"),wait))
+        Logging::Log("[EYE_TRACE] Rotation log unavailable");
+    else if(!wait && rotatedTrace.Start(file.parent_path()/(L"Rotated-"+file.filename().wstring())))
+        Logging::Log("[EYE_TRACE] Capturing source, eye and post-Present samples");
+    else Logging::Log(wait ? "[EYE_TRACE] Paired trace with bounded GPU wait" :
+                             "[EYE_TRACE] Paired trace without GPU wait");
 }
 void D3DService::RequestStereoCapture(const std::filesystem::path& directory) {
     if(!Runtime::desktopAuditOnly) { Logging::Log("[STEREO_CAPTURE] GPU readback disabled in VR");return; }
     captureDirectory=directory; capturePending=true; captureMask=0;
     Logging::Log("[STEREO_CAPTURE] Requested one pair; readback will briefly stall, disregard timing windows");
 }
+#endif
 namespace {
 void ApplyQuestLook(HWND window) {
     static QuestMouseLook look;
@@ -631,15 +676,9 @@ void ApplyQuestLook(HWND window) {
     const bool gameplay=focused && !VrOptions::IsVisible() && GetCursorInfo(&cursor) &&
         !(cursor.flags&CURSOR_SHOWING);
     const bool active=OpenXRService::xrFocused && OpenXRService::poseValid && stick.isActive;
-    const bool native=Runtime::questNativeLook;
-    const auto move=look.Update(active && gameplay && !native,
+    const auto move=look.Update(active && gameplay,
         stick.currentState.x,stick.currentState.y,elapsed,Runtime::questLookSpeed);
-    static bool nativeReported=false,mouseReported=false;
-    if(active && gameplay && native && !nativeReported &&
-        std::hypot(stick.currentState.x,stick.currentState.y)>.16f) {
-        nativeReported=true;
-        Logging::Log("[QUEST_LOOK] OpenXR right stick reached native gamepad route");
-    }
+    static bool mouseReported=false;
     if((move.x || move.y) && GetForegroundWindow()==window) {
         INPUT input{};
         input.type=INPUT_MOUSE;
@@ -669,22 +708,31 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
         }
         return result;
     }
+#ifdef BF2VR_DIAGNOSTICS
+    RotationTrace::Sample rotationSample{};
     bool gamePresent = false;
     const auto entry = Timing::Clock::now();
+#endif
     {
         std::unique_lock lock(Runtime::mutex);
+#ifdef BF2VR_DIAGNOSTICS
         const auto lockAcquired = Timing::Clock::now();
+#endif
         if (Runtime::enabled && (swapChain == pSwapChain || MatchesGameSwapchain(swapChain, pDevice, gameWindow))) {
+#ifdef BF2VR_DIAGNOSTICS
             gamePresent = true;
             if(Runtime::desktopAuditOnly)MarkerGeometryAudit::Present(pDevice,pContext);
+#endif
             ++uiPlacementFrame;
             for(auto& [ctx,transform]:uiAnchors)if(transform)transform->NextFrame();
             FinishDrawAudit();
+#ifdef BF2VR_DIAGNOSTICS
             Timing::Add(Timing::LockWait, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(lockAcquired-entry).count()));
             static Timing::Clock::time_point previousReturn{};
             if (previousReturn.time_since_epoch().count()) Timing::Add(Timing::GameGap,
                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(entry-previousReturn).count()));
             previousReturn = entry;
+#endif
             if (pSwapChain != swapChain) {
                 pSwapChain = swapChain;
                 Logging::Log("[D3D11] Actual game DXGI Present callback observed");
@@ -693,10 +741,10 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
             BF2Service::RefreshMainView();
             MenuInput::UpdateQuestPointer();
             ApplyQuestLook(gameWindow);
-            RestoreUITargets();
             OpenXRService::HandleStates();
             if (!OpenXRService::xrExiting) {
                 if (auto* eye = OpenXRService::EyeTarget()) {
+#ifdef BF2VR_DIAGNOSTICS
                     if (Runtime::cameraEnabled && Runtime::projectionEnabled) {
                         static uint64_t samples=0, eyeMismatch=0, revisionMismatch=0;
                         ++samples;
@@ -709,6 +757,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                         }
                     }
                     Timing::Scope captureTiming(Timing::CopyCPU);
+#endif
                     Microsoft::WRL::ComPtr<ID3D11Texture2D> backbuffer;
                     DXGI_SWAP_CHAIN_DESC desc{};
                     HRESULT hr = swapChain->GetDesc(&desc);
@@ -729,14 +778,41 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                         }
                     }
                     if (SUCCEEDED(hr)) {
+#ifdef BF2VR_DIAGNOSTICS
+                        if(sourceTrace.Active()) {
+                            if(rotation.active)
+                                rotationSample=rotation.Begin(swapChain,desc,interval,flags,entry,
+                                    lastHudProducer==uiPlacementFrame-1,lastHudBinding==uiPlacementFrame-1);
+                            rotation.BeforeCopy(rotationSample,pDevice,pContext);
+                            const auto sample=sourceTrace.SampleTexture(pDevice,pContext,backbuffer.Get(),desc.BufferDesc.Format,
+                                OpenXRService::RenderEye(),OpenXRService::poseRevision,BF2Service::projectionEye,
+                                BF2Service::projectionRevision,Runtime::swapCapturedEyes);
+                            if(FAILED(sample)) {
+                                sourceTrace.Stop();
+                                Logging::Log("[EYE_TRACE] Source sampling failed",static_cast<int>(sample));
+                            }
+                        }
+#endif
+                        bool guardEligible=desc.BufferCount==3 && desc.SwapEffect==DXGI_SWAP_EFFECT_DISCARD;
+#ifdef BF2VR_DIAGNOSTICS
+                        guardEligible=guardEligible && !OpenXRService::sourcePair && !Runtime::swapCapturedEyes;
+#endif
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
-                            OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair);
+                            OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair,
+                            guardEligible ? OpenXRService::RenderEye() : -1);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));
                         OpenXRService::xrExiting = true;
                     } else {
+#ifdef BF2VR_DIAGNOSTICS
                         const int captureEye=OpenXRService::RenderEye();
+                        if(eyeTrace.Active()) {
+                            auto result=eyeTrace.Sample(pDevice,pContext,eye,captureEye,OpenXRService::poseRevision,
+                                BF2Service::projectionEye,BF2Service::projectionRevision,Runtime::swapCapturedEyes);
+                            if(FAILED(result)) { eyeTrace.Stop(); Logging::Log("[EYE_TRACE] Failed",static_cast<int>(result)); }
+                            else if(!eyeTrace.Active()) Logging::Log("[EYE_TRACE] Finished");
+                        }
                         if (capturePending && captureEye==0) { captureMask=3; capturePending=false; }
                         if (captureMask & (1u<<captureEye)) {
                             try {
@@ -760,6 +836,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                                 Logging::Log(std::string("[STEREO_CAPTURE] Aborted: ")+error.what());
                             }
                         }
+#endif
                         static bool firstCopy = true;
                         if (firstCopy) { Logging::Log("[D3D11] Completed game backbuffer captured into eye image"); firstCopy = false; }
                     }
@@ -778,14 +855,47 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                 Logging::Log("[HUD_STARTUP] HUD draw or binding lost; checking for replacement target");
             }
             if(auditPending) {
-                auditRows.clear();auditSurfaces.clear();auditRows.reserve(8192);auditPending=false;auditActive=true;
+                auditDrawCount=0;
+#ifdef BF2VR_DIAGNOSTICS
+                auditRows.clear();auditRows.reserve(8192);
+#endif
+                auditSurfaces.clear();auditPending=false;auditActive=true;
             }
         }
     }
     // CPU duration includes any desktop/vsync/driver wait.
+#ifdef BF2VR_DIAGNOSTICS
     const auto presentStart = Timing::Clock::now();
+#endif
     const HRESULT result = presentHook.call<HRESULT>(swapChain, interval, flags);
+#ifdef BF2VR_DIAGNOSTICS
+    if(rotationSample.generation) {
+        const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(Timing::Clock::now()-presentStart).count();
+        const auto after=RotationTrace::Read(swapChain,rotationSample.effect);
+        std::lock_guard lock(Runtime::mutex);
+        if(rotation.active && rotationSample.generation==rotation.generation && rotatedTrace.Active()) {
+            // Discard swapchains provide no guarantee of preservation. Observe
+            // only; never feed these pixels back into rendering. Row N here
+            // precedes source N+1 only if the Present counts are consecutive.
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> next;
+            DXGI_SWAP_CHAIN_DESC desc{};
+            HRESULT sample=E_FAIL;
+            if(Runtime::enabled && result==S_OK && swapChain==pSwapChain &&
+               SUCCEEDED(swapChain->GetDesc(&desc)) &&
+               SUCCEEDED(swapChain->GetBuffer(0,IID_PPV_ARGS(&next)))) {
+                sample=rotatedTrace.SampleTexture(pDevice,pContext,next.Get(),desc.BufferDesc.Format,
+                    0,rotationSample.seq,0,static_cast<uint64_t>(after.count),false);
+            }
+            if(FAILED(sample) || !sourceTrace.Active()) {
+                if(rotatedTrace.Active())rotatedTrace.Stop();
+                Logging::Log(FAILED(sample) ? "[EYE_TRACE] Post-Present sampling stopped early" :
+                                             "[EYE_TRACE] Post-Present sampling finished");
+            }
+        }
+        rotation.Finish(rotationSample,after,result,elapsed,!sourceTrace.Active());
+    }
     if (gamePresent) { Timing::Elapsed(Timing::DesktopPresent, presentStart); Timing::Report(); }
+#endif
     return result;
 }
 int D3DService::CaptureResources() {
@@ -841,20 +951,26 @@ int D3DService::Initialize() {
     MenuInput::Initialize(gameWindow);
     // Capture only the finished backbuffer at Present. Replaying arbitrary
     // engine Draw passes into the eye targets mixes incompatible postprocess data.
-    OpenXRService::uiLayerEnabled = false;
-    Logging::Log("[D3D11] Completed-frame capture enabled; per-Draw replay and separate HUD hook disabled");
+    Logging::Log("[D3D11] Completed-frame capture enabled");
     return 0;
 }
 int D3DService::Uninitialize() {
+#ifdef BF2VR_DIAGNOSTICS
+    rotation.Stop();
+    if(rotatedTrace.Active())rotatedTrace.Stop();
+    if(eyeTrace.Active())eyeTrace.Stop();
+    if(sourceTrace.Active())sourceTrace.Stop();
+#endif
     uiAnchors.clear();
+#ifdef BF2VR_DIAGNOSTICS
     MarkerGeometryAudit::Cancel();
+#endif
     MenuInput::Shutdown();hudEnabled=false;menuTransform.reset();
     selectedHudTargetKey=nullptr;selectedHudTarget.Reset();
     hudOverlayTarget.Reset();hudOverlayView.Reset();hudOverlayFrame=~0ull;
     selectedHudView.Reset();selectedHudResource.Reset();selectableSurfaces.clear();hudTransform.reset();
     auditActive=false;auditPending=false;startupSelection=false;autoHudDiscovery=false;
-    auditSurfaces.clear();auditRows.clear();
-    RestoreUITargets();
+    auditSurfaces.clear();
     frameBlitter.reset();
     // Detours stay resident and pass through; removing live trampolines is unsafe.
     return 0;

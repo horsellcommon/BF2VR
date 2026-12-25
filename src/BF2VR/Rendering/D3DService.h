@@ -26,12 +26,17 @@ class D3DService {
     static int Initialize();
     static void ConfigureStartupHud(const std::string& shader);
     static int CaptureResources();
+#ifdef BF2VR_DIAGNOSTICS
     static void RequestHudPreview(const std::filesystem::path& file);
+#endif
     static void SelectHudSurface(int index);
     static void QueueHudShader(const std::string& code);
     static void EnableHudTransform(bool enable);
+#ifdef BF2VR_DIAGNOSTICS
     static void RequestHudAudit(const std::filesystem::path& file);
+    static void RequestEyeTrace(const std::filesystem::path& file);
     static void RequestStereoCapture(const std::filesystem::path& directory);
+#endif
     static int Uninitialize();
 
     static inline ID3D11Device* pDevice;
@@ -39,8 +44,6 @@ class D3DService {
     static inline IDXGISwapChain* pSwapChain;
     static inline void* presentAddress = nullptr;
     static inline HWND gameWindow = nullptr;
-    static inline ID3D11RenderTargetView* uiRTV;
-    static inline ID3D11Texture2D* uiBuffer;
 
  private:
     static inline std::unique_ptr<FrameBlitter> frameBlitter;
@@ -56,26 +59,6 @@ class D3DService {
     static inline SafetyHookInline drawHook;
     static void DrawDetour(ID3D11DeviceContext* pContext, UINT VertexCount, UINT StartVertexLocation);
 
-    static inline SafetyHookMid uiHook;
-    static void OnUIDraw();
-    static void RestoreUITargets();
-    static inline bool uiTargetsSaved = false;
-    static inline ID3D11RenderTargetView* savedUI[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    static inline ID3D11DepthStencilView* savedDepth = nullptr;
-
-    static inline ID3D11VertexShader* pVertexShader = nullptr;
-    static inline ID3D11PixelShader* pPixelShader = nullptr;
-
-    enum DrawStage {
-       WAITED,
-       DRAWING_L,
-       DRAWN_L,
-       DRAWING_R,
-       DRAWN_R,
-       COMPLETE
-    };
-
-    static inline DrawStage drawStage = COMPLETE;
 };
 
 }  // namespace BF2VR

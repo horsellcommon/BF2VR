@@ -11,6 +11,7 @@
 // GNU General Public License for more details.
 
 #pragma once
+#include <filesystem>
 #include <Classes.h>
 #include <safetyhook.hpp>
 #include <Xinput.h>
@@ -26,6 +27,10 @@ class BF2Service {
     static int Uninitialize();
     static void RestoreVisualSettings();
     static void RefreshMainView();
+#ifdef BF2VR_DIAGNOSTICS
+    static void StartPoseTrace();
+    static void SavePoseTrace(const std::filesystem::path& path);
+#endif
     static void ResetCameraAnchor(bool recenterOnly=false);
     static inline std::atomic<RenderView*> cachedMainView{nullptr};
     static inline uint64_t projectionRevision = 0;
@@ -33,26 +38,12 @@ class BF2Service {
     static inline Matrix4 viewMatrix;
     static inline Matrix4 headCenterMatrix;
     static inline Matrix4 projMatrix;
-    static inline XINPUT_GAMEPAD gamepad;
-    static inline bool inGame = false;
 
  private:
-
-
     static inline SafetyHookMid earlyViewHook;
     static inline SafetyHookInline projectionHook;
     static RenderView* PrepareCamera(RenderView* view);
     static Matrix4* ProjectionOverride(RenderView* view, Matrix4* output, void* camera);
-
-    static inline SafetyHookMid buildViewsHook;
-    static void BuildViews(RenderView* view);
-
-    static inline SafetyHookMid resizeScreenHook;
-
-
-
-    static inline SafetyHookMid gamepadHook;
-    static void GamepadUpdate(GamepadState* state);
 };
 
 }  // namespace BF2VR
