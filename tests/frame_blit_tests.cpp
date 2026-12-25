@@ -11,6 +11,7 @@
 #include <MenuShader.h>
 #include <HudStartup.h>
 #include <MarkerGeometryAudit.h>
+#include <WeaponProbe.h>
 #include <UiAnchorTransform.h>
 #include <array>
 #include <algorithm>
@@ -170,6 +171,116 @@ int main() {
             context->Unmap(staging.Get(), 0);
             require(correct, "left/right pixels preserved while scaling and resizing source");
         }
+#ifdef BF2VR_DIAGNOSTICS
+        {
+            BF2VR::VisibilityProbe parts;
+            std::istringstream selected("2 192 29010 1 2 3 28506 0 4 5 6");
+            require(parts.Start(selected,100) && parts.Matches({28506,0,4,5,6},4099) &&
+                !parts.Matches({28506,0,4,5,7},101) && !parts.Matches({192,0,1,2,3},101) &&
+                !parts.Matches({192,29010,1,2,3},4100),"exact mesh identity and automatic expiry");
+            std::istringstream incomplete("2 192 29010 1 2 3");
+            require(!parts.Start(incomplete,200) && !parts.Matches({192,29010,1,2,3},201),"reject incomplete selection");
+            BF2VR::WeaponMotion tracking;
+            Matrix4 head{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},delta{};
+            auto grip=head;grip.o={.2f,-.15f,-.4f,1};
+            require(tracking.Sample(head,head,grip,1,delta) && BF2VR::SameRigid(delta,head),"neutral grip");
+            grip.o.x+=.1f;
+            require(tracking.Sample(head,head,grip,1.075f,delta) && std::abs(delta.o.x-.1075f)<1e-5f,"scaled grip translation");
+            grip.o.x=.2f;
+            grip.x={0,1,0,0};grip.y={-1,0,0,0};
+            for(float x:{-.032f,.032f}) {
+                auto eye=head;eye.o.x=x;
+                require(tracking.Sample(head,eye,grip,1,delta),"rotated grip");
+                auto pivot=BF2VR::ComposeRigid(BF2VR::InverseRigid(eye),tracking.reference);
+                require(BF2VR::SameRigid(BF2VR::ComposeRigid(eye,BF2VR::ComposeRigid(delta,pivot)),grip),"stereo pivot");
+            }
+            require(!tracking.Sample(head,head,Matrix4{},1,delta),"invalid grip ignored");
+            tracking={};grip=head;
+            require(tracking.Sample(head,head,grip,1,delta,100000000),"filter starts neutral");
+            grip.o={.01f,.01f,-.01f,1};
+            require(tracking.Sample(head,head,grip,1,delta,140000000) &&
+                    delta.o.x==.01f && delta.o.y==.01f && delta.o.z==-.01f,"unfiltered grip translation");
+            auto firstEye=delta;
+            require(tracking.Sample(head,head,grip,1,delta,140000000) && BF2VR::SameRigid(firstEye,delta),"one filter update per pair");
+            using Motion=BF2VR::WeaponMotion;
+            grip.x={0,1,0,0};grip.y={-1,0,0,0};
+            require(tracking.Sample(head,head,grip,1,delta,170000000) && delta.x.y>0 &&
+                delta.x.y<1 && BF2VR::ValidRigid(delta),"smooth rotation without reversing wrist");
+            Motion::requestedMode=Motion::TranslationOnly|Motion::Raw;
+            require(tracking.Sample(head,head,grip,1,delta,200000000) && delta.x.x==1 &&
+                delta.o.x==.01f && delta.o.y==.01f,"isolate raw translation");
+            Motion::requestedMode=Motion::MirrorX|Motion::TranslationOnly|Motion::Raw;
+            require(tracking.Sample(head,head,grip,1,delta,200000000) && delta.o.x==.01f,
+                "mode unchanged in second eye");
+            require(tracking.Sample(head,head,grip,1,delta,230000000) && delta.o.x==-.01f &&
+                delta.o.y==.01f,"opposite direction trial");
+            Motion::requestedMode=Motion::FixedPivot;
+            for(float reach:{-.3f,-.75f}) {
+                tracking={};grip=head;grip.o={.19f,-.3f,reach,1};
+                require(tracking.Sample(head,head,grip,1,delta,100000000),"neutral virtual pivot");
+                grip.y={0,0,1,0};grip.z={0,-1,0,0};
+                grip.o.x+=.08f;
+                for(float x:{-.032f,.032f}) {
+                    auto eye=head;eye.o.x=x;
+                    require(tracking.Sample(head,eye,grip,1,delta,130000000),"pitch around virtual grip");
+                    auto point=head;point.o=Motion::Pivot(Motion::pivotCm.load());
+                    auto local=BF2VR::ComposeRigid(BF2VR::InverseRigid(eye),point);
+                    auto moved=BF2VR::ComposeRigid(eye,BF2VR::ComposeRigid(delta,local));
+                    require(std::abs(moved.o.x-point.o.x-.08f)<1e-5f &&
+                            std::abs(moved.o.y-point.o.y)<1e-5f && std::abs(moved.o.z-point.o.z)<1e-5f &&
+                            moved.y.z>0 && moved.y.z<1,"pitch keeps grip stable at either reach");
+                }
+            }
+            Motion::requestedMode=0;
+            using Probe=BF2VR::WeaponProbe;
+            require(Probe::ArmStride(11736)==52 && Probe::ArmStride(17346,11736)==52 &&
+                    !Probe::ArmStride(17346) && !Probe::ArmStride(11736,1),"Imperial arm sections");
+            for(const auto& part:Probe::weapons) {
+                require(Probe::Weapon(part.count,part.start)==&part && !Probe::ArmStride(part.count,part.start),
+                        "unique weapon layout separate from arms");
+            }
+            for(unsigned n:{30798,43590,13014,17664,13524,31524,26910,41073,99999})
+                require(!Probe::Weapon(n,0),"body and unknown equipment stay native");
+            require(!Probe::Weapon(180,30798) && !Probe::Weapon(5142,43590) && !Probe::Weapon(15336,26910)
+                    && Probe::Weapon(960,0)->stride==40 && Probe::Weapon(960,26508)->stride==52,
+                    "distinguish body sections and shared index counts");
+            for(unsigned n:{12072,9741,12312,14736,13527,8622,24204,10716,25854})
+                require(BF2VR::WeaponProbe::ArmStride(n)!=0,"confirmed arm mesh");
+            for(unsigned n:{192,28506,180,30798,72,46089,5142,43590,96,41955,240,17664,13014,144,41799,720,13524,31524,34788,26910,15336})
+                require(!BF2VR::WeaponProbe::ArmStride(n),"retain body and blaster");
+            BF2VR::WeaponProbe probe;
+            require(SUCCEEDED(probe.Initialize(device.Get(),context.Get())),"weapon shader setup");
+            ComPtr<ID3D11DeviceContext1> ctx;require(SUCCEEDED(context.As(&ctx)),"weapon context");
+            D3D11_BUFFER_DESC b{};b.ByteWidth=2048;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            ComPtr<ID3D11Buffer> camera;require(SUCCEEDED(device->CreateBuffer(&b,nullptr,&camera)),"camera fixture");
+            UINT first=0,count=80;auto* native=camera.Get();
+            ctx->VSSetConstantBuffers1(2,1,&native,&first,&count);
+            for(float x:{0.f,158.f}) {
+                float rows[128][4]{};rows[2][0]=1;rows[2][3]=-x;rows[37][0]=x;
+                rows[6][0]=1.08f;rows[7][1]=1.92f;rows[9][2]=-1;rows[13][3]=x==0?-2.227f:-600.f;rows[10][0]=1.08f;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                probe.Run([&]{
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"private camera bound");
+                    float shift=0;memcpy(&shift,data.data()+10*16+12,4);
+                    require(std::abs(shift-(x==0?-.0648f:0.f))<.00001f,"only local camera shifts");
+                });
+                probe.Run([&]{
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"arm projection readback");
+                    float projected=0;memcpy(&projected,data.data()+10*16,4);
+                    require(projected==(x==0?0.f:1.08f),"hide only local arms while looking down");
+                },true);
+                ComPtr<ID3D11Buffer> after;ctx->VSGetConstantBuffers1(2,1,&after,&first,&count);
+                require(after.Get()==native && first==0 && count==80,"camera restored");
+            }
+            native=nullptr;ctx->VSSetConstantBuffers(2,1,&native);
+        }
+#endif
         // Synthetic triple-buffer sequence. Raw repeats must never contaminate the other eye.
         desc.Width=32;desc.Height=16;desc.BindFlags=0;
         ComPtr<ID3D11Texture2D> stereo;
@@ -334,6 +445,43 @@ float4 PS(Vertex v):SV_Target {float2 p=(v.uv-.5)/.5+.5;if(any(p<0)||any(p>1))re
         markerBlendRT.BlendOp=markerBlendRT.BlendOpAlpha=D3D11_BLEND_OP_ADD;markerBlendRT.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
         ComPtr<ID3D11BlendState> markerBlend;require(SUCCEEDED(device->CreateBlendState(&markerBlendDesc,&markerBlend)), "marker blend fixture");context->OMSetBlendState(markerBlend.Get(),nullptr,~0u);
         const auto markerFolder=std::filesystem::temp_directory_path()/("BF2VR-GeometryRegression-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+        {
+            const auto dir=std::filesystem::path(markerFolder.string()+"-weapon");
+            D3D11_VIEWPORT vp{0,0,640,480,0,1}; context->RSSetViewports(1,&vp);
+            auto cbDesc=markerDesc;cbDesc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            cbDesc.ByteWidth=2048;
+            ComPtr<ID3D11Buffer> cb;
+            require(SUCCEEDED(device->CreateBuffer(&cbDesc,nullptr,&cb)),"weapon constants");
+            using Audit=BF2VR::MarkerGeometryAudit;
+            Audit::Request(dir,true);Audit::Present(device.Get(),context.Get());
+            Audit::Draw(context.Get(),2,46089,1,0,0,0); // no camera
+            context->VSSetConstantBuffers(2,1,cb.GetAddressOf());
+            std::array<unsigned,512> payload{};
+            payload[0]=7;
+            context->UpdateSubresource(cb.Get(),0,nullptr,payload.data(),0,0);
+            Audit::Draw(context.Get(),2,777,1,12,0,0);
+            payload[0]=19;
+            context->UpdateSubresource(cb.Get(),0,nullptr,payload.data(),0,0);
+            Audit::Draw(context.Get(),2,888,1,12,0,0);
+            context->Flush();
+            for(unsigned i=0;i<100 && !std::filesystem::exists(dir/"draws.csv");++i) {
+                Audit::Present(device.Get(),context.Get());Sleep(1);
+            }
+            std::ifstream draws(dir/"draws.csv");std::string line;
+            std::getline(draws,line);std::getline(draws,line);
+            require(line.starts_with("0,2,777,1,"),"unfamiliar mesh with camera captured");
+            std::getline(draws,line);
+            require(line.starts_with("1,2,888,1,") && !std::getline(draws,line),"second camera captured");
+            draws.close();
+            for(int index=0;index<2;++index) {
+                std::ifstream raw(dir/("buffer-"+std::to_string(index)+".bin"),std::ios::binary);
+                unsigned value=0;raw.read(reinterpret_cast<char*>(&value),sizeof(value));
+                require(raw && value==markerFixture[index],"per-draw camera constants preserved");
+            }
+            ID3D11Buffer* empty=nullptr;context->VSSetConstantBuffers(2,1,&empty);
+            for(const auto& entry:std::filesystem::directory_iterator(dir))if(entry.is_regular_file())std::filesystem::remove(entry.path());
+            std::filesystem::remove(dir);
+        }
         BF2VR::MarkerGeometryAudit::Request(markerFolder);BF2VR::MarkerGeometryAudit::Present(device.Get(),context.Get());
         BF2VR::MarkerGeometryAudit::Draw(context.Get(),1,6,1,12,-3,0);
         const std::array<unsigned,4> laterMarkerData{100,200,300,400};context->UpdateSubresource(markerBuffer.Get(),0,nullptr,laterMarkerData.data(),0,0);context->Flush();

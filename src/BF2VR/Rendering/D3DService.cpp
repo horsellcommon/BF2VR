@@ -42,6 +42,7 @@
 #ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
+#include <WeaponProbe.h>
 #endif
 #include <UiAnchorTransform.h>
 namespace BF2VR {
@@ -54,6 +55,29 @@ std::filesystem::path captureDirectory;
 bool capturePending=false;
 EyeStripTrace eyeTrace,sourceTrace,rotatedTrace;
 RotationTrace rotation;
+WeaponProbe weaponProbe;
+WeaponMotion weaponMotion;
+void UpdateWeaponMotion(bool ready) {
+    const bool wasTracking=WeaponProbe::tracking;
+    WeaponProbe::tracking=false;
+    if(!WeaponProbe::requested)weaponMotion.calibrated=false;
+    else if(ready && OpenXRService::xrFocused && OpenXRService::poseTracked &&
+            ActionsService::handValid[1]) {
+        const auto& location=ActionsService::handLocations[1];
+        constexpr auto tracked=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+        XrView grip{XR_TYPE_VIEW};grip.pose=location.pose;
+        Matrix4 delta{};
+        if((location.locationFlags&tracked)==tracked &&
+           (weaponMotion.calibrated || OpenXRService::RenderEye()==0) &&
+           weaponMotion.Sample(BF2Service::headCenterMatrix,BF2Service::viewMatrix,
+                               fromOpenXR(grip),Runtime::worldUnitsPerMeter.load(),delta,OpenXRService::xrFrameState.predictedDisplayTime)) {
+            weaponProbe.SetMotion(delta);
+            WeaponProbe::tracking=true;
+        }
+    }
+    if(wasTracking!=WeaponProbe::tracking)
+        Logging::Log(WeaponProbe::tracking?"[WEAPON] Right grip tracking active":"[WEAPON] Native view restored");
+}
 #endif
 std::atomic_bool auditActive=false;
 bool auditPending=false;
@@ -329,6 +353,22 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     if(rotation.active.load(std::memory_order_relaxed))
         (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
+    if(Runtime::desktopAuditOnly && context==D3DService::pContext && kind==2 &&
+       instances==1 && base==0 && first==0 && visibilityProbe.Hide(context,count,start))return;
+    if(context==D3DService::pContext && kind==2 && instances==1 && !base && !first) {
+        if(WeaponProbe::hideArms && WeaponProbe::MatchesLayout(context,
+                WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
+            weaponProbe.Run(original,true);
+            return;
+        }
+        if(Runtime::desktopAuditOnly ? GetTickCount64()<WeaponProbe::until.load() : WeaponProbe::tracking) {
+            const auto* part=WeaponProbe::Weapon(count,start);
+            if(part && WeaponProbe::MatchesLayout(context,part->stride,part->format)) {
+                weaponProbe.Run(original);
+                return;
+            }
+        }
+    }
 #endif
     RecordDraw(context,kind,count,instances);
     ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,original);});
@@ -721,6 +761,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
         if (Runtime::enabled && (swapChain == pSwapChain || MatchesGameSwapchain(swapChain, pDevice, gameWindow))) {
 #ifdef BF2VR_DIAGNOSTICS
             gamePresent = true;
+            weaponProbe.NextFrame();
             if(Runtime::desktopAuditOnly)MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
             ++uiPlacementFrame;
@@ -843,7 +884,11 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                 }
                 if (!OpenXRService::xrExiting) {
                     OpenXRService::FinishEye();
+#ifdef BF2VR_DIAGNOSTICS
+                    UpdateWeaponMotion(OpenXRService::PrepareDraw());
+#else
                     OpenXRService::PrepareDraw();
+#endif
 
                 }
             }
@@ -923,6 +968,10 @@ int D3DService::CaptureResources() {
     frameBlitter = std::make_unique<FrameBlitter>();
     const HRESULT blitHr = frameBlitter->Initialize(pDevice, pContext);
     if (FAILED(blitHr)) { Logging::Log("[D3D11] Isolated frame-copy pipeline unavailable", static_cast<int>(blitHr)); return -1; }
+#ifdef BF2VR_DIAGNOSTICS
+    if(FAILED(weaponProbe.Initialize(pDevice,pContext)))
+        Logging::Log("[WEAPON] Weapon transform unavailable");
+#endif
     presentAddress = probe.PresentAddress();
     pSwapChain = nullptr;
     Logging::Log("[D3D11] Captured real IDXGISwapChain::Present from temporary hidden probe");

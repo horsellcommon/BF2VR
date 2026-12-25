@@ -29,6 +29,7 @@
 #ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
+#include <WeaponProbe.h>
 #endif
 namespace BF2VR {
 LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = nullptr;
@@ -187,6 +188,53 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                 if(!(input>>x>>y)||!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>1||std::abs(y)>1)x=y=0;
                 Runtime::hudTestAimX=x;Runtime::hudTestAimY=y;
             }
+            const bool hideArms=GetFileAttributesW((folder/L"HideArms.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+            if(WeaponProbe::hideArms.exchange(hideArms)!=hideArms)
+                Logging::Log(hideArms?"[PARTS] First-person arm filter enabled":"[PARTS] Arm filter off");
+            if(Runtime::desktopAuditOnly && DeleteFileW((folder/L"ShiftWeapon.flag").c_str())) {
+                WeaponProbe::until=GetTickCount64()+3000;
+                Logging::Log("[WEAPON] Three-second desktop shift requested");
+            }
+            if(!Runtime::desktopAuditOnly) {
+                const auto modeFile=folder/L"WeaponTrial.txt";
+                if(GetFileAttributesW(modeFile.c_str())!=INVALID_FILE_ATTRIBUTES) {
+                    std::ifstream input(modeFile);
+                    unsigned mode=0;
+                    int x=0,y=0,z=0;
+                    if(!(input>>mode) || mode>15)mode=WeaponMotion::TranslationOnly;
+                    if((mode&WeaponMotion::FixedPivot) && input>>x>>y>>z &&
+                       x>=-50 && x<=50 && y>=-60 && y<=40 && z>=-100 && z<=0) {
+                        auto packed=WeaponMotion::Pack(x,y,z);
+                        if(WeaponMotion::pivotCm.exchange(packed)!=packed)
+                            Logging::Log(std::format("[WEAPON] Grip pivot (cm) {} {} {}",x,y,z));
+                    }
+                    if(WeaponMotion::requestedMode.exchange(mode)!=mode)
+                        Logging::Log(std::format("[WEAPON] Trial mode {} requested",mode));
+                }
+            }
+            if(!Runtime::desktopAuditOnly && DeleteFileW((folder/L"TrackWeapon.flag").c_str()))
+                WeaponProbe::requested=true;
+            if(!Runtime::desktopAuditOnly && DeleteFileW((folder/L"StopWeapon.flag").c_str()))
+                WeaponProbe::requested=false;
+            if(Runtime::desktopAuditOnly) {
+                const auto hide=folder/L"HideParts.txt";
+                if(GetFileAttributesW(hide.c_str())!=INVALID_FILE_ATTRIBUTES) {
+                    std::ifstream input(hide);
+                    const bool started=visibilityProbe.Start(input,GetTickCount64());
+                    input.close();
+                    if(!DeleteFileW(hide.c_str()))visibilityProbe.deadline=0;
+                    Logging::Log(started?"[PARTS] Four-second visibility test requested":"[PARTS] Invalid selection");
+                }
+                const auto end=visibilityProbe.deadline.load();
+                if(end && GetTickCount64()>=end) {
+                    visibilityProbe.deadline=0;
+                    Logging::Log(std::format("[PARTS] Restored after {} matching draws",visibilityProbe.hits.load()));
+                }
+            }
+            const auto weaponFlag=folder/L"CaptureWeaponConstants.flag";
+            if(Runtime::desktopAuditOnly && GetFileAttributesW(weaponFlag.c_str())!=INVALID_FILE_ATTRIBUTES &&
+               DeleteFileW(weaponFlag.c_str()))
+                MarkerGeometryAudit::Request(folder/(L"WeaponConstants-"+std::to_wstring(GetTickCount64())),true);
             const auto markerGeometry=folder/L"CaptureMarkerGeometry.flag";
             if(Runtime::desktopAuditOnly && GetFileAttributesW(markerGeometry.c_str())!=INVALID_FILE_ATTRIBUTES && DeleteFileW(markerGeometry.c_str())) {
                 MarkerGeometryAudit::Request(folder/(L"MarkerGeometry-"+std::to_wstring(GetTickCount64())));

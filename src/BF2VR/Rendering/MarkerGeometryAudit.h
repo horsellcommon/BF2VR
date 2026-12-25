@@ -10,12 +10,12 @@
 #include <atomic>
 #include <sstream>
 namespace BF2VR {
-// Desktop-only, one complete frame. Copies bounded UI buffers; never redirects draws.
+// Desktop-only, one complete frame. Copies bounded UI or first-person shader buffers; never redirects draws.
 class MarkerGeometryAudit {
     using Buffer=Microsoft::WRL::ComPtr<ID3D11Buffer>;
     static inline std::mutex mutex;
     static inline std::atomic_bool active=false;
-    static inline bool pending=false,waiting=false;
+    static inline bool pending=false,waiting=false,weaponCapture=false;
     static inline unsigned capturedFrames=0,waitingFrames=0;
     static inline ID3D11Device* observedDevice=nullptr;
     static inline std::filesystem::path folder;
@@ -27,11 +27,11 @@ class MarkerGeometryAudit {
     static inline std::vector<std::string> rows;
     static inline size_t bytes=0;
     static inline bool truncated=false;
-    static int Keep(ID3D11DeviceContext* context,ID3D11Buffer* buffer) {
+    static int Keep(ID3D11DeviceContext* context,ID3D11Buffer* buffer,bool fresh=false) {
         if(!buffer)return -1;
-        for(size_t i=0;i<buffers.size();++i)if(buffers[i].address==reinterpret_cast<uintptr_t>(buffer))return static_cast<int>(i);
+        for(size_t i=0;!fresh && i<buffers.size();++i)if(buffers[i].address==reinterpret_cast<uintptr_t>(buffer))return static_cast<int>(i);
         D3D11_BUFFER_DESC desc{};buffer->GetDesc(&desc);
-        if(buffers.size()>=64 || desc.ByteWidth>8*1024*1024 || bytes+desc.ByteWidth>16*1024*1024) { truncated=true;return -2; }
+        if(buffers.size()>=(weaponCapture?256u:64u) || (fresh && desc.ByteWidth>128*1024) || desc.ByteWidth>8*1024*1024 || bytes+desc.ByteWidth>16*1024*1024) { truncated=true;return -2; }
         Snapshot snapshot;snapshot.source=desc;snapshot.address=reinterpret_cast<uintptr_t>(buffer);
         D3D11_BUFFER_DESC copy{};copy.ByteWidth=desc.ByteWidth;copy.Usage=D3D11_USAGE_STAGING;copy.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         if(FAILED(observedDevice->CreateBuffer(&copy,nullptr,&snapshot.copy)))return -3;
@@ -62,8 +62,8 @@ public:
         catch(...) { context->Unmap(staging.Get(),0);throw; }
         context->Unmap(staging.Get(),0);return S_OK;
     }
-    static void Request(const std::filesystem::path& destination) {
-        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;pending=true;
+    static void Request(const std::filesystem::path& destination,bool weapon=false) {
+        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;weaponCapture=weapon;pending=true;
     }
     static void Present(ID3D11Device* device,ID3D11DeviceContext* context) {
         std::lock_guard lock(mutex);
@@ -79,7 +79,8 @@ public:
             try {
                 std::filesystem::create_directories(folder);
                 std::ofstream draws(folder/"draws.csv");
-                draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,ib,ibFormat,ibOffset,vb0,stride0,offset0,vb1,stride1,offset1,vb2,stride2,offset2,vb3,stride3,offset3,vsCBs,psTextures,stencil,stencilRef,stencilReadMask,stencilWriteMask,frontFunc,backFunc,scissorEnabled,sx0,sy0,sx1,sy1\n";
+                if(weaponCapture)draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,target,width,height,minDepth,maxDepth,format,stride,vb,ib,vsCBs\n";
+                else draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,ib,ibFormat,ibOffset,vb0,stride0,offset0,vb1,stride1,offset1,vb2,stride2,offset2,vb3,stride3,offset3,vsCBs,psTextures,stencil,stencilRef,stencilReadMask,stencilWriteMask,frontFunc,backFunc,scissorEnabled,sx0,sy0,sx1,sy1\n";
                 for(size_t i=0;i<rows.size();++i)draws<<i<<','<<rows[i]<<'\n';
                 std::ofstream index(folder/"buffers.csv");index<<"id,bytes,usage,bind,stride,result\n";
                 for(size_t i=0;i<buffers.size();++i) {
@@ -90,19 +91,63 @@ public:
                 }
                 std::ofstream counts(folder/"contexts.csv");counts<<"context,type,draws,matches,sameDevice\n";
                 for(const auto& [pointer,entry]:contexts)counts<<reinterpret_cast<uintptr_t>(pointer)<<','<<entry.type<<','<<entry.draws<<','<<entry.matches<<','<<entry.sameDevice<<'\n';
-                std::ofstream note(folder/"capture.txt");note<<"Desktop-only native UI geometry diagnostic. No draws or shader bindings changed. Raw game data: private recon only, do not distribute. Truncated="<<truncated<<"; bytes="<<bytes<<"; draws="<<rows.size()<<"; gpuReady="<<completed<<"; first-use resource snapshots"<<"\n";
+                std::ofstream note(folder/"capture.txt");note<<(weaponCapture?"Desktop-only candidate weapon constant snapshots.":"Desktop-only native UI geometry diagnostic.")<<" No draws or shader bindings changed. Raw game data: private recon only, do not distribute. Truncated="<<truncated<<"; bytes="<<bytes<<"; draws="<<rows.size()<<"; gpuReady="<<completed<<"; first-use resource snapshots"<<"\n";
             } catch(...) { /* A diagnostic failure must not interrupt the native Present. */ }
             buffers.clear();rows.clear();observedContext=nullptr;
         }
         if(pending) { pending=false;buffers.clear();rows.clear();contexts.clear();bytes=0;truncated=false;capturedFrames=0;observedContext=context;observedDevice=device;active=true; }
     }
+    static void CaptureWeaponDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,
+                                  unsigned instances,unsigned start,int base,unsigned startInstance) {
+        if(kind!=1 && kind!=2)return;
+        // Match the shared view constants, independent of mesh, LOD and vertex layout.
+        // Snapshot each draw separately because dynamic buffers can be rewritten in place.
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
+        if(FAILED(context->QueryInterface(IID_PPV_ARGS(&context1))))return;
+        Buffer camera;
+        UINT first=0,length=0;
+        context1->VSGetConstantBuffers1(2,1,&camera,&first,&length);
+        if(!camera || length<80)return;
+        D3D11_BUFFER_DESC cb{};camera->GetDesc(&cb);
+        if(first>cb.ByteWidth/16 || cb.ByteWidth/16-first<80 ||
+           (length!=80 && cb.ByteWidth!=2048))return;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+        context->OMGetRenderTargets(1,&target,nullptr);
+        if(!target)return;
+        D3D11_RENDER_TARGET_VIEW_DESC targetDesc{};target->GetDesc(&targetDesc);
+        Microsoft::WRL::ComPtr<ID3D11Buffer> vertices;
+        UINT stride=0,offset=0;context->IAGetVertexBuffers(0,1,&vertices,&stride,&offset);
+        Buffer indices;DXGI_FORMAT indexFormat{};UINT indexOffset=0;
+        context->IAGetIndexBuffer(&indices,&indexFormat,&indexOffset);
+        UINT viewportCount=1;D3D11_VIEWPORT viewport{};
+        context->RSGetViewports(&viewportCount,&viewport);
+        if(viewportCount!=1 || viewport.Width<640 || viewport.Height<480)return;
+        if(rows.size()>=256){truncated=true;return;}
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+        context->VSGetShader(&vs,nullptr,nullptr);context->PSGetShader(&ps,nullptr,nullptr);
+        std::ostringstream row;
+        row<<kind<<','<<count<<','<<instances<<','<<start<<','<<base<<','<<startInstance<<','
+           <<reinterpret_cast<uintptr_t>(ps.Get())<<','<<reinterpret_cast<uintptr_t>(vs.Get())<<','
+           <<reinterpret_cast<uintptr_t>(target.Get())<<','<<viewport.Width<<','<<viewport.Height<<','
+           <<viewport.MinDepth<<','<<viewport.MaxDepth<<','<<targetDesc.Format<<','<<stride<<','
+           <<reinterpret_cast<uintptr_t>(vertices.Get())<<','<<reinterpret_cast<uintptr_t>(indices.Get())<<",\"";
+        row<<"2:"<<Keep(context,camera.Get(),true)<<':'<<first<<':'<<length<<" \"";
+        rows.push_back(row.str());
+    }
     static void Cancel() { std::lock_guard lock(mutex);active=false;pending=waiting=false;buffers.clear();rows.clear();contexts.clear(); }
     static void Draw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,unsigned startInstance) {
         if(!active)return;
-        std::lock_guard lock(mutex);if(!active || rows.size()>=2048) { truncated=true;return; }
+        std::lock_guard lock(mutex);if(!active || rows.size()>=4848) { truncated=true;return; }
         auto [entry,inserted]=contexts.try_emplace(context);
         if(inserted) { Microsoft::WRL::ComPtr<ID3D11Device> device;context->GetDevice(&device);entry->second.type=context->GetType();entry->second.sameDevice=device.Get()==observedDevice; }
         ++entry->second.draws;if(!entry->second.sameDevice)return;
+        if(weaponCapture) {
+            const auto before=rows.size();
+            CaptureWeaponDraw(context,kind,count,instances,start,base,startInstance);
+            if(rows.size()!=before)++entry->second.matches;
+            return;
+        }
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;context->OMGetRenderTargets(1,&target,nullptr);if(!target)return;
         D3D11_RENDER_TARGET_VIEW_DESC view{};target->GetDesc(&view);if(view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)return;
         Microsoft::WRL::ComPtr<ID3D11Resource> resource;target->GetResource(&resource);Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
