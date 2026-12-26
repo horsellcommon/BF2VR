@@ -160,6 +160,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     bool requested=false;
     const bool autoSquare=GetFileAttributesW((folder/L"KeepWindowSize.flag").c_str())==INVALID_FILE_ATTRIBUTES;
 #ifdef BF2VR_DIAGNOSTICS
+    bool partsKeyDown=false,shiftKeyDown=false;
     ULONGLONG traceStart=0;
     auto saveTrace=[&] {
         BF2Service::SavePoseTrace(folder/(L"PoseTrace-"+std::to_wstring(traceStart)+L".csv"));
@@ -167,6 +168,19 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     };
 #endif
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
+#ifdef BF2VR_DIAGNOSTICS
+        if(Runtime::desktopAuditOnly && GetForegroundWindow()==D3DService::gameWindow) {
+            const bool stock=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+            const bool modified=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
+            if(!partsKeyDown && stock!=modified)
+                MarkerGeometryAudit::Request(folder/((stock?L"Stock-":L"Modified-")+std::to_wstring(GetTickCount64())),
+                                             false,false,false,true);
+            partsKeyDown=stock||modified;
+            const bool shift=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
+            if(shift && !shiftKeyDown)WeaponProbe::until=GetTickCount64()+3000;
+            shiftKeyDown=shift;
+        }
+#endif
         const bool optionsChanged=VrOptions::Update();
         if (++controlPoll >= 50 || optionsChanged) {
             controlPoll = 0;

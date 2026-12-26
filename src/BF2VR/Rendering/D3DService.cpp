@@ -363,6 +363,8 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
     if(Runtime::desktopAuditOnly && context==D3DService::pContext && kind==2 &&
        instances==1 && base==0 && first==0 && visibilityProbe.Hide(context,count,start))return;
+    const bool preview=Runtime::desktopAuditOnly && WeaponProbe::until.load()!=0 &&
+                       GetTickCount64()<WeaponProbe::until.load();
     unsigned barrel=0;
     if(count==960 && context==D3DService::pContext && (kind==1 || kind==2) &&
        instances==1 && !base && !first && WeaponProbe::tracking &&
@@ -382,6 +384,15 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
             if((WeaponProbe::barrelMask.load() & barrel) && GetTickCount64()<WeaponProbe::barrelUntil.load())return;
         } else barrel=0;
     }
+    if((preview || WeaponProbe::tracking) && context==D3DService::pContext &&
+       (kind==1 || kind==2) && instances==1 && !base && !first) {
+        if(const auto* section=WeaponProbe::CapturedSection(context,count,start)) {
+            const bool model=!preview && (weaponMotion.pairMode&WeaponMotion::ModelGrip);
+            if(model && section->primary)weaponProbe.Observe(section->primary);
+            weaponProbe.Run(original,false,model,barrel);
+            return;
+        }
+    }
     if(context==D3DService::pContext && (kind==2 || barrel) && instances==1 && !base && !first) {
         if(WeaponProbe::tracking && WeaponProbe::SpecialistCheck(context,count,start)) {
             weaponProbe.Run(original,true);
@@ -392,10 +403,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
             weaponProbe.Run(original,true);
             return;
         }
-        if(Runtime::desktopAuditOnly ? GetTickCount64()<WeaponProbe::until.load() : WeaponProbe::tracking) {
+        if(Runtime::desktopAuditOnly ? preview : WeaponProbe::tracking) {
             const auto* part=WeaponProbe::Weapon(count,start);
             if((part && WeaponProbe::MatchesLayout(context,part->stride,part->format)) ||
-               (!Runtime::desktopAuditOnly && WeaponProbe::MatchesAttachment(context,count,start))) {
+               WeaponProbe::MatchesAttachment(context,count,start)) {
                 const bool model=!Runtime::desktopAuditOnly && (weaponMotion.pairMode&WeaponMotion::ModelGrip);
                 if(model)weaponProbe.Observe(count);
                 weaponProbe.Run(original,false,model,barrel);
@@ -403,6 +414,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
             }
         }
     }
+    if((preview || (WeaponProbe::tracking && (weaponMotion.pairMode&WeaponMotion::ModelGrip))) &&
+       context==D3DService::pContext &&
+       (kind==1 || kind==2) && instances==1 && !base && !first && count>=12 &&
+       weaponProbe.TryExtra(original,preview))return;
 #endif
     RecordDraw(context,kind,count,instances);
     ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,original);});

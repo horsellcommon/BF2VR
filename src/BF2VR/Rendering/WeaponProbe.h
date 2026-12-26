@@ -10,6 +10,7 @@
 #include <fstream>
 #include <filesystem>
 #include <CameraAnchor.h>
+#include <InfantrySections.h>
 #include <DirectXMath.h>
 
 namespace BF2VR {
@@ -67,7 +68,8 @@ struct GripProfiles {
     // Stable primary draw IDs, in faction and infantry class order.
     static constexpr unsigned ids[]={26481,35433,13437,30393,18468,23106,14919,51315,
         34788,29769,22536,26508,46089,41955,28506,41799,42204,37932,15999,57507,
-        16401,46443,15285,16620};
+        16401,46443,15285,16620,
+        3636,10992,11970,15348,15522,16308,21666,25308,25551,25833,28020,28839,41025};
     static constexpr int count=std::size(ids);
     static inline std::atomic_int active{-1};
     static inline std::atomic<uint64_t> values[count]{};
@@ -91,6 +93,28 @@ struct GripProfiles {
         case 57507:return {0,-1,0};
         case 46443:return {0,0,-2};
         default:return {};
+        }
+    }
+    static const wchar_t* WeaponName(int i) {
+        if(i<0 || i>=count)return nullptr;
+        switch(ids[i]) {
+        case 3636:return L"Blurrg-1120";
+        case 10992:return L"DL-18";
+        case 11970:return L"SE-44C";
+        case 15348:return L"S-5";
+        case 15522:return L"IQA-11";
+        case 16308:return L"A280";
+        case 16401:return L"EL-16HFE";
+        case 21666:return L"E-11D";
+        case 23106:return L"DC-15LE";
+        case 25308:return L"NT-242";
+        case 25551:return L"T-21";
+        case 25833:return L"Cycler Rifle";
+        case 28020:return L"TL-50";
+        case 28839:return L"CR-2";
+        case 37932:return L"FWMB-10K";
+        case 41025:return L"A280-CFE";
+        default:return nullptr;
         }
     }
     static Trim Read(int i) {
@@ -257,7 +281,7 @@ class WeaponProbe {
     Matrix4 motion{{1,0,0,0},{0,1,0,0},{0,0,1,0},{-.06f,0,0,1}};
     bool dirty=true,wasHidden=false;
     Ptr<ID3D11UnorderedAccessView> view;
-    unsigned draws=0;
+    unsigned draws=0,extraDraws=0,inspected=0;
 public:
     static inline std::atomic<ULONGLONG> until{0};
     static inline std::atomic_bool requested=false,hideArms=false;
@@ -359,6 +383,22 @@ public:
         return a && a->stride==stride && a->offset==offset &&
                a->vertexBytes==vertexBytes && a->indexBytes==indexBytes;
     }
+    static const InfantrySection* CapturedSection(ID3D11DeviceContext* context,unsigned count,unsigned start) {
+        const auto* first=FirstSection(count,start);
+        if(!first)return nullptr;
+        Ptr<ID3D11Buffer> vb,ib;
+        UINT stride=0,offset=0,indexOffset=0;DXGI_FORMAT format{};
+        context->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
+        context->IAGetIndexBuffer(&ib,&format,&indexOffset);
+        if(!vb || !ib || indexOffset || format!=DXGI_FORMAT_R16_UINT)return nullptr;
+        Ptr<ID3D11RenderTargetView> target;
+        context->OMGetRenderTargets(1,&target,nullptr);
+        if(!target)return nullptr;
+        D3D11_RENDER_TARGET_VIEW_DESC rt{};target->GetDesc(&rt);
+        D3D11_BUFFER_DESC vertices{},indices{};
+        vb->GetDesc(&vertices);ib->GetDesc(&indices);
+        return MatchSection(first,stride,offset,vertices.ByteWidth,indices.ByteWidth,rt.Format);
+    }
     static bool MatchesAttachment(ID3D11DeviceContext* context,unsigned count,unsigned start) {
         if(!Attachment(count,start))return false;
         Ptr<ID3D11Buffer> vb,ib;
@@ -426,7 +466,7 @@ public:
     }
     void NextFrame(){
         GripProfiles::active=observed;
-        observed=-1;draws=0;
+        observed=-1;draws=extraDraws=inspected=0;
     }
     HRESULT Initialize(ID3D11Device* device,ID3D11DeviceContext* immediate) {
         Ptr<ID3D11Device1> dev;
@@ -467,17 +507,31 @@ void CS(uint i:SV_GroupIndex) {
             float3 grip=float3(dot(bones[j],anchor),dot(bones[j+1],anchor),dot(bones[j+2],anchor));
             float3 local=mul(nativeView,grip)+float3(v[2].w,v[3].w,v[4].w);
             if(!all(isfinite(local)) || any(abs(local)>1.5)){result[i]=row;return;}
-            if(dz.w==2) {
+            if(dz.w>=2) {
                 // Bone 6 points along model +Z. OpenXR aim points along -Z.
                 // Cancel native view and bone rotation before applying eye-relative aim.
                 float3x3 bone=float3x3(bones[j].xyz,bones[j+1].xyz,bones[j+2].xyz);
                 float3x3 basis=mul(nativeView,bone);
                 if(!(abs(determinant(basis)-1)<.05)){result[i]=row;return;}
+                // Unknown sections must have a weapon grip in the native view.
+                // Test before applying controller rotation or the square projection.
+                if(dz.w==3) {
+                    float3 origin=mul(nativeView,float3(bones[j].w,bones[j+1].w,bones[j+2].w))
+                                 +float3(v[2].w,v[3].w,v[4].w);
+                    float3 alignment=float3(-basis[0][0],basis[1][1],-basis[2][2]);
+                    if(!all(abs(origin-float3(.12,-.15,-.20))<.55) || !all(alignment>.60)) {
+                        result[i]=row;return;
+                    }
+                }
                 float3x3 modelToAim=float3x3(-1,0,0,0,1,0,0,0,-1);
                 rot=mul(mul(rot,modelToAim),transpose(basis));
                 moved=mul(rot,nativeView);
             }
-            translationDelta-=mul(rot,local);
+            if(dz.w==4) {
+                // Desktop comparison keeps the native pose, shifting accepted parts only.
+                rot=float3x3(1,0,0,0,1,0,0,0,1);
+                moved=nativeView;
+            } else translationDelta-=mul(rot,local);
         }
         float3 shift=mul(rot,float3(v[2].w,v[3].w,v[4].w))+translationDelta;
         if(i>=2 && i<=4)row=float4(moved[i-2],shift[i-2]);
@@ -518,30 +572,53 @@ void CS(uint i:SV_GroupIndex) {
         b.ByteWidth=1280;
         return device->CreateBuffer(&b,nullptr,&constant);
     }
+    // Keep discovery bounded and independent of the established meshes' draw budget.
+    static bool CandidateLayout(unsigned stride,unsigned format) {
+        return stride>=40 && stride<=64 && !(stride%4) &&
+            (format==DXGI_FORMAT_R10G10B10A2_UNORM || format==DXGI_FORMAT_R11G11B10_FLOAT);
+    }
+    template<class Draw> bool TryExtra(Draw&& draw,bool desktop=false) {
+        if((!desktop && !controllerOrientation) || !constant || extraDraws>=16 || inspected>=48)return false;
+        ++inspected;
+        Ptr<ID3D11Buffer> vb;UINT stride=0,offset=0;
+        ctx->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
+        if(!vb || !CandidateLayout(stride,DXGI_FORMAT_R10G10B10A2_UNORM))return false;
+        Ptr<ID3D11RenderTargetView> target;ctx->OMGetRenderTargets(1,&target,nullptr);
+        if(!target)return false;
+        D3D11_RENDER_TARGET_VIEW_DESC rt{};target->GetDesc(&rt);
+        if(!CandidateLayout(stride,rt.Format))return false;
+        return Submit(draw,false,true,0,true,desktop);
+    }
     template<class Draw> void Run(Draw&& draw,bool hide=false,bool model=false,unsigned barrel=0) {
-        if(!constant || draws>=16){draw();return;}
+        if(!Submit(draw,hide,model,barrel,false))draw();
+    }
+private:
+    template<class Draw> bool Submit(Draw&& draw,bool hide,bool model,unsigned barrel,bool extra,bool desktop=false) {
+        if(!constant || (!extra && draws>=16))return false;
         Ptr<ID3D11Buffer> source;UINT first=0,count=0;
         ctx->VSGetConstantBuffers1(2,1,&source,&first,&count);
-        if(!source || count!=80){draw();return;}
+        if(!source || count!=80)return false;
         D3D11_BUFFER_DESC desc{};source->GetDesc(&desc);
-        if(first>desc.ByteWidth/16 || desc.ByteWidth/16-first<80){draw();return;}
+        if(extra && (first || desc.ByteWidth!=2048))return false;
+        if(first>desc.ByteWidth/16 || desc.ByteWidth/16-first<80)return false;
         Ptr<ID3D11ShaderResourceView> instance,palette;
         if(model) {
             ctx->VSGetShaderResources(0,1,&instance);ctx->VSGetShaderResources(2,1,&palette);
-            if(!instance || !palette){draw();return;}
+            if(!instance || !palette)return false;
             D3D11_SHADER_RESOURCE_VIEW_DESC a{},b{};instance->GetDesc(&a);palette->GetDesc(&b);
+            if(extra && a.Buffer.NumElements!=16)return false;
             if(a.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER || a.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT ||
                a.Buffer.NumElements<13 || b.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER ||
-               b.Format!=DXGI_FORMAT_UNKNOWN){draw();return;}
+               b.Format!=DXGI_FORMAT_UNKNOWN)return false;
         }
         if(barrel)barrelApplied.fetch_or(barrel);
-        ++draws;
+        if(extra)++extraDraws;else ++draws;
         Ptr<ID3DDeviceContextState> prev;
         ctx->SwapDeviceContextState(state.Get(),&prev);
         auto* cb=source.Get();auto* uav=view.Get();
         if(dirty || hide!=wasHidden || model || motion.z.w!=0) {
             auto data=motion;
-            motion.z.w=data.z.w=model?(controllerOrientation?2.f:1.f):0.f;
+            motion.z.w=data.z.w=desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
             data.x.w=hide?1.f:0.f;
             ctx->UpdateSubresource(params.Get(),0,nullptr,&data,0,0);
             dirty=false;wasHidden=hide;
@@ -562,6 +639,7 @@ void CS(uint i:SV_GroupIndex) {
         ctx->VSSetConstantBuffers1(2,1,&temp,&zero,&count);
         draw();
         ctx->VSSetConstantBuffers1(2,1,&cb,&first,&count);
+        return true;
     }
 };
 }

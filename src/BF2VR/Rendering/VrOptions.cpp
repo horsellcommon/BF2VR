@@ -81,7 +81,10 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     title=effects ? L"BF2VR EFFECTS    [Tab] Options" : L"BF2VR OPTIONS    [Tab] Weapon";
     std::wstring heading;
     if(weapon) {
-        heading=id<0?L"Weapon unavailable":std::format(L"{} {}",factions[id/4],classes[id%4]);
+        if(const auto* name=GripProfiles::WeaponName(id))heading=name;
+        else if(id>=0 && size_t(id)/4<factions.size())
+            heading=std::format(L"{} {}",factions[id/4],classes[id%4]);
+        else heading=L"Weapon unavailable";
         heading+=GripProfiles::status<0?L"   Save failed":L"   [Tab] Effects";
         title=heading.c_str();text+=heading;
     }

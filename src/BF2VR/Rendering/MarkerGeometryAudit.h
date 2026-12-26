@@ -16,7 +16,7 @@ class MarkerGeometryAudit {
     using Buffer=Microsoft::WRL::ComPtr<ID3D11Buffer>;
     static inline std::mutex mutex;
     static inline std::atomic_bool active=false;
-    static inline bool pending=false,waiting=false,weaponCapture=false,gripCapture=false,renderCapture=false;
+    static inline bool pending=false,waiting=false,weaponCapture=false,gripCapture=false,renderCapture=false,partsCapture=false;
     static inline unsigned capturedFrames=0,waitingFrames=0;
     static inline ID3D11Device* observedDevice=nullptr;
     static inline std::filesystem::path folder;
@@ -63,8 +63,8 @@ public:
         catch(...) { context->Unmap(staging.Get(),0);throw; }
         context->Unmap(staging.Get(),0);return S_OK;
     }
-    static void Request(const std::filesystem::path& destination,bool weapon=false,bool grip=false,bool render=false) {
-        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;renderCapture=render;weaponCapture=weapon||grip||render;gripCapture=grip;pending=true;
+    static void Request(const std::filesystem::path& destination,bool weapon=false,bool grip=false,bool render=false,bool parts=false) {
+        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;partsCapture=parts;renderCapture=render;weaponCapture=weapon||grip||render||parts;gripCapture=grip;pending=true;
     }
     static void Present(ID3D11Device* device,ID3D11DeviceContext* context) {
         std::lock_guard lock(mutex);
@@ -80,7 +80,8 @@ public:
             try {
                 std::filesystem::create_directories(folder);
                 std::ofstream draws(folder/"draws.csv");
-                if(gripCapture)draws<<"order,part,count,start,stride,vb,offset,ib,indexOffset,indexFormat,constants,resources\n";
+                if(partsCapture)draws<<"order,count,start,stride,offset,vertexBytes,indexBytes,format,camera,first\n";
+                else if(gripCapture)draws<<"order,part,count,start,stride,vb,offset,ib,indexOffset,indexFormat,constants,resources\n";
                 else if(renderCapture)draws<<"order,count,start,stride,format,width,height,minDepth,maxDepth,camera,first\n";
                 else if(weaponCapture)draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,target,width,height,minDepth,maxDepth,format,stride,vb,ib,vsCBs\n";
                 else draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,ib,ibFormat,ibOffset,vb0,stride0,offset0,vb1,stride1,offset1,vb2,stride2,offset2,vb3,stride3,offset3,vsCBs,psTextures,stencil,stencilRef,stencilReadMask,stencilWriteMask,frontFunc,backFunc,scissorEnabled,sx0,sy0,sx1,sy1\n";
@@ -103,6 +104,8 @@ public:
     static void CaptureWeaponDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,
                                   unsigned instances,unsigned start,int base,unsigned startInstance) {
         if(kind!=1 && kind!=2)return;
+        if(partsCapture && (context!=observedContext || instances!=1 || base || startInstance ||
+                            count<12 || rows.size()>=48))return;
         if(renderCapture && (context!=observedContext || rows.size()>=32))return;
         // Match the shared view constants, independent of mesh, LOD and vertex layout.
         // Snapshot each draw separately because dynamic buffers can be rewritten in place.
@@ -124,6 +127,17 @@ public:
         Buffer indices;DXGI_FORMAT indexFormat{};UINT indexOffset=0;
         context->IAGetIndexBuffer(&indices,&indexFormat,&indexOffset);
 #ifdef BF2VR_DIAGNOSTICS
+        if(partsCapture) {
+            // Compare section metadata only. Never copy vertex or index data.
+            if(!vertices || !indices || indexOffset || indexFormat!=DXGI_FORMAT_R16_UINT ||
+               cb.ByteWidth!=2048 || length!=80 || first || stride<16 || stride>64)return;
+            D3D11_BUFFER_DESC vb{},ib{};vertices->GetDesc(&vb);indices->GetDesc(&ib);
+            std::ostringstream sample;
+            sample<<count<<','<<start<<','<<stride<<','<<offset<<','<<vb.ByteWidth<<','
+                  <<ib.ByteWidth<<','<<targetDesc.Format<<','<<Keep(context,camera.Get(),true)<<','<<first;
+            rows.push_back(sample.str());
+            return;
+        }
         if(gripCapture) {
             if(context!=observedContext || kind!=2 || instances!=1 || base || startInstance ||
                targetDesc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM || !vertices || !indices ||

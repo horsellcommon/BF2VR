@@ -273,6 +273,23 @@ int main() {
             Motion::pivotCm=savedPivot;
             Motion::requestedMode=0;
             using Probe=BF2VR::WeaponProbe;
+            unsigned primaryCount=0;
+            for(const auto& part:BF2VR::infantrySections) {
+                auto* first=BF2VR::FirstSection(part.count,part.start);
+                require(BF2VR::MatchSection(first,part.stride,part.offset,part.vertexBytes,
+                            part.indexBytes,part.format)==&part,"exact infantry section lookup");
+                require(!BF2VR::MatchSection(first,part.stride,part.offset,part.vertexBytes,
+                            part.indexBytes+1,part.format),"reject unrelated index buffer");
+                require(!Probe::ArmStride(part.count,part.start),"weapon section separate from arms");
+                if(part.primary) {
+                    ++primaryCount;
+                    const int profile=BF2VR::GripProfiles::Find(part.primary);
+                    require(profile>=0 && BF2VR::GripProfiles::WeaponName(profile) &&
+                            part.primary==part.count,"named global calibration");
+                }
+            }
+            require(primaryCount==16 && !BF2VR::FirstSection(41073,0) &&
+                    !BF2VR::FirstSection(42417,0),"all unlocks and no Imperial body draws");
             require(Probe::ArmStride(11736)==52 && Probe::ArmStride(17346,11736)==52 &&
                     !Probe::ArmStride(17346) && !Probe::ArmStride(11736,1),"Imperial arm sections");
             // Primary grip-bearing draw for each faction in class order.
@@ -370,7 +387,20 @@ int main() {
                 require(line.find("0,weapon,26481,984,40,0,8,0,4,57,2:1:0:80")==0 &&
                     !std::getline(stream,line) && std::filesystem::file_size(folder/"buffer-0.bin")==2048,
                     "capture only weapon and preserve geometry offsets");
-                stream.close();std::filesystem::remove_all(folder);
+                stream.close();
+                const auto parts=folder/"sections";
+                ctx->IASetIndexBuffer(ptr,DXGI_FORMAT_R16_UINT,0);
+                Audit::Request(parts,false,false,false,true);Audit::Present(device.Get(),ctx.Get());
+                Audit::Draw(ctx.Get(),1,96,1,0,0,0);
+                ctx->Flush();
+                for(int i=0;i<100 && !std::filesystem::exists(parts/"draws.csv");++i) {
+                    Sleep(1);Audit::Present(device.Get(),ctx.Get());
+                }
+                std::ifstream sections(parts/"draws.csv");
+                std::getline(sections,line);std::getline(sections,line);
+                require(line=="0,96,0,40,8,2048,2048,24,0,0" &&
+                        !std::filesystem::exists(parts/"buffer-1.bin"),"attachment metadata and camera only");
+                sections.close();std::filesystem::remove_all(folder);
                 ctx->OMSetRenderTargets(0,nullptr,nullptr);ptr=nullptr;
                 ctx->IASetVertexBuffers(0,1,&ptr,&stride,&offset);ctx->IASetIndexBuffer(nullptr,DXGI_FORMAT_R16_UINT,0);
             }
@@ -497,6 +527,45 @@ int main() {
                             std::abs(out[3][3]-.005f)<1e-5f,"native pitch leaves controller orientation and grip intact");
                     },false,true);
                 }
+                // Unknown weapon and attachment layouts use the same native grip.
+                probe.NextFrame();
+                D3D11_TEXTURE2D_DESC td{};td.Width=td.Height=4;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+                td.Format=DXGI_FORMAT_R10G10B10A2_UNORM;td.BindFlags=D3D11_BIND_RENDER_TARGET;
+                ComPtr<ID3D11Texture2D> rt;ComPtr<ID3D11RenderTargetView> target;
+                require(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&rt)) &&
+                        SUCCEEDED(device->CreateRenderTargetView(rt.Get(),nullptr,&target)),"extra target");
+                auto* render=target.Get();ctx->OMSetRenderTargets(1,&render,nullptr);
+                auto bd=b;bd.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+                ComPtr<ID3D11Buffer> vb;require(SUCCEEDED(device->CreateBuffer(&bd,nullptr,&vb)),"extra vertices");
+                auto* stream=vb.Get();UINT offset=0;
+                float rows[128][4]{};
+                rows[2][0]=rows[3][1]=rows[4][2]=rows[6][0]=rows[7][1]=1;
+                rows[9][2]=-1;rows[13][3]=-600;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                for(UINT stride:{40u,52u})for(int type:{0,1,2,3}) {
+                    if(type==3){auto shift=head;shift.o.x=-.06f;probe.SetMotion(shift);}
+                    else {auto aim=head;aim.o.x=.2f;probe.SetMotion(aim,true,.76733f,true);}
+                    ctx->IASetVertexBuffers(0,1,&stream,&stride,&offset);
+                    bones[21][0]=bones[23][2]=type==1?1.f:-1.f;
+                    bones[22][3]=type==2?-1.4f:-.12f;
+                    bind(2,bones,sizeof(bones));
+                    int calls=0;
+                    require(probe.TryExtra([&]{
+                        ++calls;
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                                data.size()==1280,"extra camera readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        if(type==0)require(std::abs(out[6][0]-.76733f)<1e-5f &&
+                            std::abs(out[2][3]-.08f)<1e-5f,"extra grip and square projection");
+                        else if(type==3)require(std::abs(out[2][3]+.06f)<1e-5f && out[6][0]==1,
+                            "desktop preview shifts grip without changing projection");
+                        else require(!memcmp(out,rows,sizeof(out)),"unrelated skeleton retains original camera");
+                    },type==3) && calls==1,"extra drawn once");
+                }
+                ctx->OMSetRenderTargets(0,nullptr,nullptr);stream=nullptr;UINT zero=0;
+                ctx->IASetVertexBuffers(0,1,&stream,&zero,&zero);
                 ID3D11ShaderResourceView* empty=nullptr;
                 ctx->VSSetShaderResources(0,1,&empty);ctx->VSSetShaderResources(2,1,&empty);
             }
