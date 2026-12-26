@@ -6,6 +6,8 @@ An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade
 
 - Battlefront II with these settings: DirectX 12 off, TAA High, and Borderless window mode.
 
+- Steam overlay AND EA overlay disabled.
+
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
 1. Extract `BF2VR-0.4.1-win64.zip` into a fresh folder. Keep all the extracted files together.
@@ -46,6 +48,7 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 
 - Objective and player markers may briefly drift during gameplay.
 - VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen.
+- Title will sometimes crash when switching maps.
 
 ## Troubleshooting and removal
 
