@@ -9,13 +9,14 @@
 #include <mutex>
 #include <atomic>
 #include <sstream>
+#include <WeaponProbe.h>
 namespace BF2VR {
 // Desktop-only, one complete frame. Copies bounded UI or first-person shader buffers; never redirects draws.
 class MarkerGeometryAudit {
     using Buffer=Microsoft::WRL::ComPtr<ID3D11Buffer>;
     static inline std::mutex mutex;
     static inline std::atomic_bool active=false;
-    static inline bool pending=false,waiting=false,weaponCapture=false;
+    static inline bool pending=false,waiting=false,weaponCapture=false,gripCapture=false,renderCapture=false;
     static inline unsigned capturedFrames=0,waitingFrames=0;
     static inline ID3D11Device* observedDevice=nullptr;
     static inline std::filesystem::path folder;
@@ -62,8 +63,8 @@ public:
         catch(...) { context->Unmap(staging.Get(),0);throw; }
         context->Unmap(staging.Get(),0);return S_OK;
     }
-    static void Request(const std::filesystem::path& destination,bool weapon=false) {
-        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;weaponCapture=weapon;pending=true;
+    static void Request(const std::filesystem::path& destination,bool weapon=false,bool grip=false,bool render=false) {
+        std::lock_guard lock(mutex);if(active || pending || waiting)return;folder=destination;renderCapture=render;weaponCapture=weapon||grip||render;gripCapture=grip;pending=true;
     }
     static void Present(ID3D11Device* device,ID3D11DeviceContext* context) {
         std::lock_guard lock(mutex);
@@ -79,7 +80,9 @@ public:
             try {
                 std::filesystem::create_directories(folder);
                 std::ofstream draws(folder/"draws.csv");
-                if(weaponCapture)draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,target,width,height,minDepth,maxDepth,format,stride,vb,ib,vsCBs\n";
+                if(gripCapture)draws<<"order,part,count,start,stride,vb,offset,ib,indexOffset,indexFormat,constants,resources\n";
+                else if(renderCapture)draws<<"order,count,start,stride,format,width,height,minDepth,maxDepth,camera,first\n";
+                else if(weaponCapture)draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,target,width,height,minDepth,maxDepth,format,stride,vb,ib,vsCBs\n";
                 else draws<<"order,kind,count,instances,start,base,startInstance,ps,vs,ib,ibFormat,ibOffset,vb0,stride0,offset0,vb1,stride1,offset1,vb2,stride2,offset2,vb3,stride3,offset3,vsCBs,psTextures,stencil,stencilRef,stencilReadMask,stencilWriteMask,frontFunc,backFunc,scissorEnabled,sx0,sy0,sx1,sy1\n";
                 for(size_t i=0;i<rows.size();++i)draws<<i<<','<<rows[i]<<'\n';
                 std::ofstream index(folder/"buffers.csv");index<<"id,bytes,usage,bind,stride,result\n";
@@ -91,7 +94,7 @@ public:
                 }
                 std::ofstream counts(folder/"contexts.csv");counts<<"context,type,draws,matches,sameDevice\n";
                 for(const auto& [pointer,entry]:contexts)counts<<reinterpret_cast<uintptr_t>(pointer)<<','<<entry.type<<','<<entry.draws<<','<<entry.matches<<','<<entry.sameDevice<<'\n';
-                std::ofstream note(folder/"capture.txt");note<<(weaponCapture?"Desktop-only candidate weapon constant snapshots.":"Desktop-only native UI geometry diagnostic.")<<" No draws or shader bindings changed. Raw game data: private recon only, do not distribute. Truncated="<<truncated<<"; bytes="<<bytes<<"; draws="<<rows.size()<<"; gpuReady="<<completed<<"; first-use resource snapshots"<<"\n";
+                std::ofstream note(folder/"capture.txt");note<<(renderCapture?"Native pre-transform camera samples.":weaponCapture?"Desktop-only candidate weapon constant snapshots.":"Desktop-only native UI geometry diagnostic.")<<" No draws or shader bindings changed. Raw game data: private recon only, do not distribute. Truncated="<<truncated<<"; bytes="<<bytes<<"; draws="<<rows.size()<<"; gpuReady="<<completed<<"; first-use resource snapshots"<<"\n";
             } catch(...) { /* A diagnostic failure must not interrupt the native Present. */ }
             buffers.clear();rows.clear();observedContext=nullptr;
         }
@@ -100,6 +103,7 @@ public:
     static void CaptureWeaponDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,
                                   unsigned instances,unsigned start,int base,unsigned startInstance) {
         if(kind!=1 && kind!=2)return;
+        if(renderCapture && (context!=observedContext || rows.size()>=32))return;
         // Match the shared view constants, independent of mesh, LOD and vertex layout.
         // Snapshot each draw separately because dynamic buffers can be rewritten in place.
         Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
@@ -119,9 +123,53 @@ public:
         UINT stride=0,offset=0;context->IAGetVertexBuffers(0,1,&vertices,&stride,&offset);
         Buffer indices;DXGI_FORMAT indexFormat{};UINT indexOffset=0;
         context->IAGetIndexBuffer(&indices,&indexFormat,&indexOffset);
+#ifdef BF2VR_DIAGNOSTICS
+        if(gripCapture) {
+            if(context!=observedContext || kind!=2 || instances!=1 || base || startInstance ||
+               targetDesc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM || !vertices || !indices ||
+               rows.size()>=12)return;
+            const auto* part=WeaponProbe::Weapon(count,start);
+            const unsigned expected=part?part->stride:WeaponProbe::ArmStride(count,start);
+            if(!expected || stride!=expected || (part && part->format!=targetDesc.Format))return;
+            std::ostringstream record;
+            record<<(part?"weapon":"arms")<<','<<count<<','<<start<<','<<stride<<','
+                  <<Keep(context,vertices.Get())<<','<<offset<<','<<Keep(context,indices.Get())
+                  <<','<<indexOffset<<','<<indexFormat<<',';
+            for(UINT slot=0;slot<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;++slot) {
+                Buffer constants;UINT begin=0,size=0;
+                context1->VSGetConstantBuffers1(slot,1,&constants,&begin,&size);
+                if(constants)record<<slot<<':'<<Keep(context,constants.Get(),true)<<':'<<begin<<':'<<size<<' ';
+            }
+            record<<',';
+            for(UINT slot=0;slot<16;++slot) {
+                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+                context->VSGetShaderResources(slot,1,&srv);
+                if(!srv)continue;
+                D3D11_SHADER_RESOURCE_VIEW_DESC d{};srv->GetDesc(&d);
+                if(d.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER && d.ViewDimension!=D3D11_SRV_DIMENSION_BUFFEREX)continue;
+                Microsoft::WRL::ComPtr<ID3D11Resource> resource;Buffer data;
+                srv->GetResource(&resource);
+                if(SUCCEEDED(resource.As(&data)))
+                    record<<slot<<':'<<Keep(context,data.Get())<<':'<<d.Buffer.FirstElement<<':'
+                          <<d.Buffer.NumElements<<':'<<d.Format<<' ';
+            }
+            rows.push_back(record.str());
+            return;
+        }
+#endif
         UINT viewportCount=1;D3D11_VIEWPORT viewport{};
         context->RSGetViewports(&viewportCount,&viewport);
         if(viewportCount!=1 || viewport.Width<640 || viewport.Height<480)return;
+        if(renderCapture) {
+            // Record native matrices only, before the mod replaces the weapon camera.
+            if(cb.ByteWidth>4096)return;
+            std::ostringstream sample;
+            sample<<count<<','<<start<<','<<stride<<','<<targetDesc.Format<<','<<viewport.Width<<','
+                  <<viewport.Height<<','<<viewport.MinDepth<<','<<viewport.MaxDepth<<','
+                  <<Keep(context,camera.Get(),true)<<','<<first;
+            rows.push_back(sample.str());
+            return;
+        }
         if(rows.size()>=256){truncated=true;return;}
         Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
         Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;

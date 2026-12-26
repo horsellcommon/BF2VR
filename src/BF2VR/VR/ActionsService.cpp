@@ -49,6 +49,13 @@ int ActionsService::Initialize() {
         }
     }
 
+#ifdef BF2VR_DIAGNOSTICS
+    XrActionCreateInfo aim{XR_TYPE_ACTION_CREATE_INFO};
+    aim.actionType=XR_ACTION_TYPE_POSE_INPUT;
+    strcpy_s(aim.actionName,"weapon_aim");
+    strcpy_s(aim.localizedActionName,"Weapon direction");
+    if(XR_FAILED(xrCreateAction(actionSet,&aim,&weaponAim)))weaponAim=XR_NULL_HANDLE;
+#endif
     // Hand click action
     xrStringToPath(OpenXRService::xrInstance, "/user/hand/left/input/trigger/value", &triggerPaths[0]);
     xrStringToPath(OpenXRService::xrInstance, "/user/hand/right/input/trigger/value", &triggerPaths[1]);
@@ -252,6 +259,11 @@ int ActionsService::Initialize() {
 
     bindings.push_back({lookAction, lookPath});
     for(const auto click:stickClicks)bindings.push_back({stickClickAction,click});
+#ifdef BF2VR_DIAGNOSTICS
+    XrPath aimPath{};
+    if(weaponAim && XR_SUCCEEDED(xrStringToPath(OpenXRService::xrInstance,"/user/hand/right/input/aim/pose",&aimPath)))
+        bindings.push_back({weaponAim,aimPath});
+#endif
     // Register bindings
     XrInteractionProfileSuggestedBinding suggestedBindings = { XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
     suggestedBindings.interactionProfile = interactionProfilePath;
@@ -301,6 +313,15 @@ int ActionsService::Initialize() {
         }
     }
 
+#ifdef BF2VR_DIAGNOSTICS
+    if(weaponAim) {
+        XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        info.action=weaponAim;
+        info.poseInActionSpace.orientation.w=1;
+        if(XR_FAILED(xrCreateActionSpace(OpenXRService::xrSession,&info,&weaponSpace)))
+            weaponSpace=XR_NULL_HANDLE;
+    }
+#endif
     Logging::Log("[Actions] Actions created");
     return 0;
 }
@@ -322,6 +343,11 @@ void ActionsService::SyncActions() {
         return;
     }
 
+#ifdef BF2VR_DIAGNOSTICS
+    if(weaponSpace && XR_FAILED(xrLocateSpace(weaponSpace,OpenXRService::xrSpace,
+        OpenXRService::xrFrameState.predictedDisplayTime,&weaponDirection)))
+        weaponDirection.locationFlags=0;
+#endif
     // Get hand poses
     for (int i = 0; i < 2; i++) {
         {
@@ -469,6 +495,9 @@ void ActionsService::SyncActions() {
 #endif
 }
 void ActionsService::ResetInput() {
+#ifdef BF2VR_DIAGNOSTICS
+    weaponDirection={XR_TYPE_SPACE_LOCATION};
+#endif
     for (int i = 0; i < 2; ++i) {
         stickClick[i]={XR_TYPE_ACTION_STATE_BOOLEAN};
         handValid[i] = false; handLocations[i] = {XR_TYPE_SPACE_LOCATION};
@@ -480,6 +509,11 @@ void ActionsService::ResetInput() {
 void ActionsService::Uninitialize() {
     ResetInput();
     for (auto& space : poseActionSpaces) { if (space) xrDestroySpace(space); space = XR_NULL_HANDLE; }
+#ifdef BF2VR_DIAGNOSTICS
+    if(weaponSpace)xrDestroySpace(weaponSpace);
+    weaponSpace=XR_NULL_HANDLE;
+    weaponAim=XR_NULL_HANDLE;
+#endif
     if (actionSet) xrDestroyActionSet(actionSet);
     actionSet = XR_NULL_HANDLE;
 }

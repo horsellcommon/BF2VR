@@ -231,6 +231,46 @@ int main() {
                             moved.y.z>0 && moved.y.z<1,"pitch keeps grip stable at either reach");
                 }
             }
+            Motion::requestedMode=Motion::Absolute|Motion::FixedPivot;
+            tracking={};grip=head;grip.o={.35f,-.5f,-.65f,1};
+            auto anchor=head;anchor.o=Motion::Pivot(Motion::pivotCm.load());
+            require(tracking.Sample(head,head,grip,1,delta,100000000) &&
+                BF2VR::SameRigid(BF2VR::ComposeRigid(delta,anchor),grip),"desk startup without calibration");
+            grip.o.x+=.002f;
+            require(tracking.Sample(head,head,grip,1,delta,120000000) &&
+                tracking.filtered.o.x>.35f && tracking.filtered.o.x<.351f,"small tremor damped");
+            auto shifted=head;shifted.o.x=.15f;
+            require(tracking.Sample(shifted,shifted,grip,1,delta,140000000) &&
+                BF2VR::SameRigid(BF2VR::ComposeRigid(shifted,BF2VR::ComposeRigid(delta,anchor)),tracking.filtered),
+                "head movement does not drag grip");
+            require(tracking.Sample(head,head,anchor,1,delta,500000000) &&
+                BF2VR::SameRigid(delta,head),"tracking recovery at natural position");
+            Motion::requestedMode=Motion::Absolute|Motion::ModelGrip|Motion::WorldProjection;
+            for(float yaw:{-1.57f,-.7f,0.f,.7f,1.57f}) {
+                tracking={};grip=head;grip.o={.21f,-.24f,-.52f,1};
+                grip.x={std::cos(yaw),0,-std::sin(yaw),0};
+                grip.z={std::sin(yaw),0,std::cos(yaw),0};
+                for(float side:{-.032f,.032f}) {
+                    auto eye=head;eye.o.x=side;
+                    require(tracking.Sample(head,eye,grip,1.075f,delta,100000000),"absolute stereo grip");
+                    auto recovered=delta;
+                    recovered.o.x/=1.075f;recovered.o.y/=1.075f;recovered.o.z/=1.075f;
+                    require(BF2VR::SameRigid(BF2VR::ComposeRigid(eye,recovered),grip),
+                        "both eyes recover the same grip at every yaw");
+                }
+            }
+            Motion::requestedMode=Motion::Absolute|Motion::ModelGrip|Motion::FixedPivot;
+            const auto savedPivot=Motion::pivotCm.exchange(Motion::Pack(0,4,0));
+            tracking={};grip=head;grip.x={0,1,0,0};grip.y={-1,0,0,0};
+            require(tracking.Sample(head,head,grip,1,delta,100000000) &&
+                std::abs(delta.o.x+.04f)<1e-5f && std::abs(delta.o.y)<1e-5f,
+                "grip trim follows controller roll");
+            Motion::pivotCm=Motion::Pack(0,5,1);
+            tracking={};
+            require(tracking.Sample(head,head,head,1,delta,200000000) &&
+                std::abs(delta.o.y-.05f)<1e-5f && std::abs(delta.o.z-.01f)<1e-5f,
+                "controller trim up and back");
+            Motion::pivotCm=savedPivot;
             Motion::requestedMode=0;
             using Probe=BF2VR::WeaponProbe;
             require(Probe::ArmStride(11736)==52 && Probe::ArmStride(17346,11736)==52 &&
@@ -255,6 +295,38 @@ int main() {
             ComPtr<ID3D11Buffer> camera;require(SUCCEEDED(device->CreateBuffer(&b,nullptr,&camera)),"camera fixture");
             UINT first=0,count=80;auto* native=camera.Get();
             ctx->VSSetConstantBuffers1(2,1,&native,&first,&count);
+            {
+                using Audit=BF2VR::MarkerGeometryAudit;
+                const auto folder=std::filesystem::temp_directory_path()/("bf2vr-grip-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
+                require(std::filesystem::create_directory(folder),"unique grip fixture");
+                D3D11_TEXTURE2D_DESC td{};td.Width=td.Height=4;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
+                td.Format=DXGI_FORMAT_R10G10B10A2_UNORM;td.BindFlags=D3D11_BIND_RENDER_TARGET;
+                ComPtr<ID3D11Texture2D> rt;ComPtr<ID3D11RenderTargetView> targetView;
+                require(SUCCEEDED(device->CreateTexture2D(&td,nullptr,&rt)) &&
+                        SUCCEEDED(device->CreateRenderTargetView(rt.Get(),nullptr,&targetView)),"grip target");
+                auto* targetPtr=targetView.Get();ctx->OMSetRenderTargets(1,&targetPtr,nullptr);
+                auto bd=b;bd.BindFlags=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER;
+                ComPtr<ID3D11Buffer> geometry;
+                require(SUCCEEDED(device->CreateBuffer(&bd,nullptr,&geometry)),"geometry fixture");
+                auto* ptr=geometry.Get();UINT stride=40,offset=8;
+                ctx->IASetVertexBuffers(0,1,&ptr,&stride,&offset);
+                ctx->IASetIndexBuffer(ptr,DXGI_FORMAT_R16_UINT,4);
+                Audit::Request(folder,true,true);Audit::Present(device.Get(),ctx.Get());
+                Audit::Draw(ctx.Get(),2,30798,1,0,0,0);
+                Audit::Draw(ctx.Get(),2,26481,1,984,0,0);
+                ctx->Flush();
+                for(int i=0;i<100 && !std::filesystem::exists(folder/"draws.csv");++i) {
+                    Sleep(1);Audit::Present(device.Get(),ctx.Get());
+                }
+                std::ifstream stream(folder/"draws.csv");std::string line;
+                std::getline(stream,line);std::getline(stream,line);
+                require(line.find("0,weapon,26481,984,40,0,8,0,4,57,2:1:0:80")==0 &&
+                    !std::getline(stream,line) && std::filesystem::file_size(folder/"buffer-0.bin")==2048,
+                    "capture only weapon and preserve geometry offsets");
+                stream.close();std::filesystem::remove_all(folder);
+                ctx->OMSetRenderTargets(0,nullptr,nullptr);ptr=nullptr;
+                ctx->IASetVertexBuffers(0,1,&ptr,&stride,&offset);ctx->IASetIndexBuffer(nullptr,DXGI_FORMAT_R16_UINT,0);
+            }
             for(float x:{0.f,158.f}) {
                 float rows[128][4]{};rows[2][0]=1;rows[2][3]=-x;rows[37][0]=x;
                 rows[6][0]=1.08f;rows[7][1]=1.92f;rows[9][2]=-1;rows[13][3]=x==0?-2.227f:-600.f;rows[10][0]=1.08f;
@@ -277,6 +349,109 @@ int main() {
                 },true);
                 ComPtr<ID3D11Buffer> after;ctx->VSGetConstantBuffers1(2,1,&after,&first,&count);
                 require(after.Get()==native && first==0 && count==80,"camera restored");
+            }
+            // An offset camera must project the grip to the same place in
+            // absolute and camera-relative coordinates during a wrist pitch.
+            for(bool preserve:{false,true}) for(float pitch:{-.6f,.6f}) {
+                float rows[128][4]{};
+                rows[2][0]=rows[3][1]=rows[4][2]=1;
+                rows[3][3]=-1.8f;rows[4][3]=.5f;
+                rows[37][1]=1.8f;rows[37][2]=-.5f;
+                rows[6][0]=1.08f;rows[7][1]=1.92f;rows[9][2]=-1;
+                rows[11][1]=rows[15][1]=1.92f;rows[11][3]=-1.8f*1.92f;
+                rows[13][2]=rows[17][2]=-1;rows[13][3]=-600.f;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                auto rotation=head;
+                float c=std::cos(pitch),s=std::sin(pitch),y=-.14f,z=-.24f;
+                rotation.y={0,c,s,0};rotation.z={0,-s,c,0};
+                rotation.o={0,y-c*y+s*z,z-s*y-c*z,1};
+                probe.SetMotion(rotation,preserve);
+                probe.Run([&]{
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"pitched camera readback");
+                    float out[80][4];memcpy(out,data.data(),sizeof(out));
+                    const bool unchanged=out[37][1]==1.8f && out[37][2]==-.5f;
+                    require(unchanged==preserve,"camera origin trial switches independently");
+                    auto project=[&](int i,float a,float b){return out[i][1]*a+out[i][2]*b+out[i][3];};
+                    require(std::abs(project(11,y+1.8f,z-.5f)-1.92f*y)<1e-5f &&
+                            std::abs(project(15,y,z)-1.92f*y)<1e-5f &&
+                            std::abs(project(17,y,z)+z)<1e-5f,"pitch preserves grip height and relative depth");
+                });
+            }
+            for(float fx:{.80413f,1.92098f}) {
+                float rows[128][4]{};
+                rows[2][0]=rows[3][1]=rows[4][2]=1;
+                rows[6][0]=rows[10][0]=rows[14][0]=fx;
+                rows[7][1]=rows[11][1]=rows[15][1]=1.92098f;
+                rows[9][2]=-1;rows[13][3]=-600;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                auto moved=head;moved.o={.1f,-.2f,0,1};
+                probe.SetMotion(moved,true,.76733f);
+                probe.Run([&]{
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"matched projection readback");
+                    float out[80][4];memcpy(out,data.data(),sizeof(out));
+                    for(int i:{6,10,14})require(std::abs(out[i][0]-.76733f)<1e-5f &&
+                        std::abs(out[i+1][1]-.76733f)<1e-5f,"both weapon focal axes match world");
+                    require(std::abs(out[10][3]-.076733f)<1e-5f && std::abs(out[15][3]+.153466f)<1e-5f &&
+                        out[13][3]==-600,"project translations and preserve weapon depth");
+                });
+            }
+            {
+                float inst[16][4]{},bones[24][4]{};
+                unsigned base=3;memcpy(inst[12],&base,4);
+                bones[21][0]=bones[22][1]=bones[23][2]=1;
+                bones[21][3]=.12f;bones[22][3]=-.12f;bones[23][3]=-.28f;
+                auto bind=[&](UINT slot,void* bytes,UINT length) {
+                    D3D11_BUFFER_DESC bd{};bd.ByteWidth=length;bd.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                    if(slot){bd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;bd.StructureByteStride=16;}
+                    D3D11_SUBRESOURCE_DATA init{};init.pSysMem=bytes;
+                    ComPtr<ID3D11Buffer> buffer;ComPtr<ID3D11ShaderResourceView> resource;
+                    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;
+                    sd.Format=slot?DXGI_FORMAT_UNKNOWN:DXGI_FORMAT_R32G32B32A32_FLOAT;sd.Buffer.NumElements=length/16;
+                    require(SUCCEEDED(device->CreateBuffer(&bd,&init,&buffer)) &&
+                        SUCCEEDED(device->CreateShaderResourceView(buffer.Get(),&sd,&resource)),"grip data");
+                    auto* srv=resource.Get();ctx->VSSetShaderResources(slot,1,&srv);
+                };
+                bind(0,inst,sizeof(inst));bind(2,bones,sizeof(bones));
+                for(float sign:{-1.f,1.f}) {
+                    auto roll=head;roll.x={0,sign,0,0};roll.y={-sign,0,0,0};roll.o={.25f,-.2f,-.55f,1};
+                    probe.SetMotion(roll,true,.76733f);
+                    probe.Run([&]{
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"model grip readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        auto at=[&](int i){return out[i][0]*.12f-out[i][1]*.155f-out[i][2]*.31f+out[i][3];};
+                        require(std::abs(at(2)-.25f)<1e-5f && std::abs(at(3)+.2f)<1e-5f &&
+                            std::abs(at(4)+.55f)<1e-5f,"roll preserves model grip");
+                    },false,true);
+                }
+                for(float pitch:{-.5f,.5f}) {
+                    float rows[128][4]{};
+                    rows[2][0]=1;rows[3][1]=rows[4][2]=std::cos(pitch);
+                    rows[3][2]=-std::sin(pitch);rows[4][1]=std::sin(pitch);
+                    rows[6][0]=rows[7][1]=1;rows[9][2]=-1;rows[13][3]=-600;
+                    ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                    auto aim=head;aim.o={.2f,-.15f,-.45f,1};
+                    probe.SetMotion(aim,true,.76733f,true);
+                    probe.Run([&]{
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"pitch readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[3][2])<1e-5f && std::abs(out[4][2]+1)<1e-5f &&
+                            std::abs(out[3][3]-.005f)<1e-5f,"native pitch leaves controller orientation and grip intact");
+                    },false,true);
+                }
+                ID3D11ShaderResourceView* empty=nullptr;
+                ctx->VSSetShaderResources(0,1,&empty);ctx->VSSetShaderResources(2,1,&empty);
             }
             native=nullptr;ctx->VSSetConstantBuffers(2,1,&native);
         }

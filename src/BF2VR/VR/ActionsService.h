@@ -39,6 +39,11 @@ class ActionsService {
     static inline XrPath lookPath;
 
     static inline XrAction stickClickAction;
+#ifdef BF2VR_DIAGNOSTICS
+    static inline XrAction weaponAim{};
+    static inline XrSpace weaponSpace{};
+    static inline XrSpaceLocation weaponDirection{XR_TYPE_SPACE_LOCATION};
+#endif
     static inline XrAction poseAction;
     static inline XrAction triggerAction;
     static inline XrAction gripAction;

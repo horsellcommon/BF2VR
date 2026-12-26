@@ -66,15 +66,23 @@ void UpdateWeaponMotion(bool ready) {
         const auto& location=ActionsService::handLocations[1];
         constexpr auto tracked=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
         XrView grip{XR_TYPE_VIEW};grip.pose=location.pose;
+        const bool absolute=WeaponMotion::requestedMode.load()&WeaponMotion::Absolute;
+        const auto& aim=ActionsService::weaponDirection;
+        const bool pointing=(aim.locationFlags&XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)!=0;
+        if(absolute && pointing)grip.pose.orientation=aim.pose.orientation;
         Matrix4 delta{};
-        if((location.locationFlags&tracked)==tracked &&
+        if((!absolute || pointing) && (location.locationFlags&tracked)==tracked &&
            (weaponMotion.calibrated || OpenXRService::RenderEye()==0) &&
            weaponMotion.Sample(BF2Service::headCenterMatrix,BF2Service::viewMatrix,
                                fromOpenXR(grip),Runtime::worldUnitsPerMeter.load(),delta,OpenXRService::xrFrameState.predictedDisplayTime)) {
-            weaponProbe.SetMotion(delta);
+            const float focal=(weaponMotion.pairMode&WeaponMotion::WorldProjection) ?
+                1.f/std::tan(Runtime::cameraFov.load()*.00872664626f) : 0.f;
+            weaponProbe.SetMotion(delta,(weaponMotion.pairMode&WeaponMotion::PreserveOrigin)!=0,focal,
+                (weaponMotion.pairMode&WeaponMotion::ControllerOrientation)!=0);
             WeaponProbe::tracking=true;
         }
     }
+    if(!WeaponProbe::tracking)weaponMotion.calibrated=false;
     if(wasTracking!=WeaponProbe::tracking)
         Logging::Log(WeaponProbe::tracking?"[WEAPON] Right grip tracking active":"[WEAPON] Native view restored");
 }
@@ -364,7 +372,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         if(Runtime::desktopAuditOnly ? GetTickCount64()<WeaponProbe::until.load() : WeaponProbe::tracking) {
             const auto* part=WeaponProbe::Weapon(count,start);
             if(part && WeaponProbe::MatchesLayout(context,part->stride,part->format)) {
-                weaponProbe.Run(original);
+                const bool model=!Runtime::desktopAuditOnly && (weaponMotion.pairMode&WeaponMotion::ModelGrip);
+                if(model && count!=24 && count!=26481 && count!=960 && count!=26505) {original();return;}
+                if(model && count==960 && start!=0) {original();return;}
+                weaponProbe.Run(original,false,model);
                 return;
             }
         }
@@ -762,7 +773,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
 #ifdef BF2VR_DIAGNOSTICS
             gamePresent = true;
             weaponProbe.NextFrame();
-            if(Runtime::desktopAuditOnly)MarkerGeometryAudit::Present(pDevice,pContext);
+            MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
             ++uiPlacementFrame;
             for(auto& [ctx,transform]:uiAnchors)if(transform)transform->NextFrame();

@@ -201,9 +201,9 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                     std::ifstream input(modeFile);
                     unsigned mode=0;
                     int x=0,y=0,z=0;
-                    if(!(input>>mode) || mode>15)mode=WeaponMotion::TranslationOnly;
+                    if(!(input>>mode) || mode>511)mode=WeaponMotion::TranslationOnly;
                     if((mode&WeaponMotion::FixedPivot) && input>>x>>y>>z &&
-                       x>=-50 && x<=50 && y>=-60 && y<=40 && z>=-100 && z<=0) {
+                       x>=-50 && x<=50 && y>=-60 && y<=40 && z>=-100 && z<=((mode&WeaponMotion::ModelGrip)?20:0)) {
                         auto packed=WeaponMotion::Pack(x,y,z);
                         if(WeaponMotion::pivotCm.exchange(packed)!=packed)
                             Logging::Log(std::format("[WEAPON] Grip pivot (cm) {} {} {}",x,y,z));
@@ -231,6 +231,10 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                     Logging::Log(std::format("[PARTS] Restored after {} matching draws",visibilityProbe.hits.load()));
                 }
             }
+            if(Runtime::desktopAuditOnly && DeleteFileW((folder/L"CaptureGrip.flag").c_str()))
+                MarkerGeometryAudit::Request(folder/(L"GripGeometry-"+std::to_wstring(GetTickCount64())),true,true);
+            if(!Runtime::desktopAuditOnly && DeleteFileW((folder/L"CompareRender.flag").c_str()))
+                MarkerGeometryAudit::Request(folder/(L"RenderCamera-"+std::to_wstring(GetTickCount64())),false,false,true);
             const auto weaponFlag=folder/L"CaptureWeaponConstants.flag";
             if(Runtime::desktopAuditOnly && GetFileAttributesW(weaponFlag.c_str())!=INVALID_FILE_ATTRIBUTES &&
                DeleteFileW(weaponFlag.c_str()))
