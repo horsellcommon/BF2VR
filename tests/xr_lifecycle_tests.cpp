@@ -55,6 +55,9 @@ void ActionsService::ResetInput() { ++resetCalls; }
 void ActionsService::SyncActions() {}
 void ActionsService::Uninitialize() {}
 bool VrOptions::Draw(ID3D11Device*,ID3D11DeviceContext*,ID3D11RenderTargetView*,UINT,UINT) {return showOptions;}
+#ifdef BF2VR_DIAGNOSTICS
+bool VrOptions::WeaponPage(){return false;}
+#endif
 void VrOptions::Shutdown() {}
 }
 extern "C" {

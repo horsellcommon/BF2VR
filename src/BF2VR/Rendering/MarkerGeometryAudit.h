@@ -130,9 +130,12 @@ public:
                rows.size()>=12)return;
             const auto* part=WeaponProbe::Weapon(count,start);
             const unsigned expected=part?part->stride:WeaponProbe::ArmStride(count,start);
-            if(!expected || stride!=expected || (part && part->format!=targetDesc.Format))return;
+            if(expected && (stride!=expected || (part && part->format!=targetDesc.Format)))return;
+            // Desktop discovery only. Never promote an unfamiliar mesh to tracked geometry.
+            if(!expected && (count<300 || stride<40 || stride>64 || stride%4 ||
+                count==41073 || count==30798 || count==43590 || count==26910))return;
             std::ostringstream record;
-            record<<(part?"weapon":"arms")<<','<<count<<','<<start<<','<<stride<<','
+            record<<(part?"weapon":expected?"arms":"candidate")<<','<<count<<','<<start<<','<<stride<<','
                   <<Keep(context,vertices.Get())<<','<<offset<<','<<Keep(context,indices.Get())
                   <<','<<indexOffset<<','<<indexFormat<<',';
             for(UINT slot=0;slot<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;++slot) {

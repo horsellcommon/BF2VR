@@ -8,6 +8,9 @@ struct VrOptions {
     static bool Key(UINT message,WPARAM key,LPARAM flags);
     static bool Update();
     static bool IsVisible();
+#ifdef BF2VR_DIAGNOSTICS
+    static bool WeaponPage();
+#endif
     static constexpr UINT Width=640,Height=520;
     static bool Draw(ID3D11Device* device,ID3D11DeviceContext* context,
         ID3D11RenderTargetView* target,UINT width,UINT height);

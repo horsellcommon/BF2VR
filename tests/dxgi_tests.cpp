@@ -1,6 +1,7 @@
 #include <VrOptions.h>
 #ifdef BF2VR_DIAGNOSTICS
 #include <RotationTrace.h>
+#include <WeaponProbe.h>
 #endif
 #include <VisualOverrides.h>
 #include <BF2Service.h>
@@ -206,6 +207,24 @@ int main() {
         require(key('R') && !VrOptions::Update() && !recentered,"R ignores recenter action");
         key(VK_RETURN);VrOptions::Update();require(recentered,"Enter still recenters");
 #ifdef BF2VR_DIAGNOSTICS
+        using Profiles=BF2VR::GripProfiles;
+        require(Profiles::Read(6)==Profiles::Trim{0,-2,4} && Profiles::Read(7)[1]==-2 && Profiles::Read(7)[2]==-3 &&
+                Profiles::Read(8)[2]==2 && Profiles::Read(9)[2]==4 && Profiles::Read(3)[2]==-2,
+                "calibrated infantry grip defaults");
+        BF2VR::WeaponProbe detector;
+        detector.Observe(26481);detector.NextFrame();
+        require(key(VK_TAB) && key(VK_RIGHT) && Profiles::Read(0)[0]==1,"weapon horizontal trim");
+        key(VK_DOWN);key(VK_LEFT);VrOptions::Update();
+        detector.Observe(35433);detector.NextFrame();
+        require(Profiles::active==1 && Profiles::Read(1)==Profiles::Default(1),"new blaster independent");
+        key(VK_RIGHT);VrOptions::Update();
+        Profiles::Set(0,{});Profiles::Set(1,{});
+        Profiles::Load(dir/L"WeaponOffsets.txt");
+        require(Profiles::Read(0)[0]==1 && Profiles::Read(0)[1]==-1 && Profiles::Read(1)[1]==0 && Profiles::Read(1)[2]==-1,"saved weapon trims");
+        detector.Observe(26481);detector.NextFrame();key('R');VrOptions::Update();
+        require(Profiles::Read(0)[1]==0 && Profiles::Read(0)[0]==1,"reset one weapon axis");
+        detector.NextFrame();key(VK_LEFT);require(Profiles::status==0,"no edits without weapon");
+        std::filesystem::remove(dir/L"WeaponOffsets.txt");
         require(key(VK_TAB) && key(VK_LEFT) && !Runtime::effects[0],"unavailable effects ignored");
         Runtime::worldAvailable=true;Runtime::postAvailable=true;
         for(int i=0;i<8;++i) {

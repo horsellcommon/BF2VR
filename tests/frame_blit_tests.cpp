@@ -275,6 +275,53 @@ int main() {
             using Probe=BF2VR::WeaponProbe;
             require(Probe::ArmStride(11736)==52 && Probe::ArmStride(17346,11736)==52 &&
                     !Probe::ArmStride(17346) && !Probe::ArmStride(11736,1),"Imperial arm sections");
+            // Primary grip-bearing draw for each faction in class order.
+            constexpr unsigned defaults[][4]={
+                {26481,35433,13437,30393}, {18468,23106,14919,51315},
+                {34788,29769,22536,26508}, {46089,41955,28506,41799},
+                {42204,37932,15999,57507}, {16401,46443,15285,16620}
+            };
+            require(Probe::ArmStride(14502)==44 && Probe::ArmStride(27246)==64 &&
+                    Probe::ArmStride(36504)==64 && Probe::ArmStride(9165)==52 &&
+                    Probe::ArmStride(21387)==56 && Probe::ArmStride(56640,21388)==56 &&
+                    !Probe::ArmStride(56640) && !Probe::ArmStride(42417) && !Probe::ArmStride(13257) &&
+                    !Probe::ArmStride(21510),"Clone and Imperial sleeves and gloves preserve body");
+            require(Probe::AttachmentSection(96,41464,40,530600,845360,188220) &&
+                    Probe::AttachmentSection(96,51316,40,729680,956240,222804),
+                    "Imperial and Clone Specialist glass");
+            for(const auto& faction:defaults) for(unsigned id:faction) {
+                unsigned hits=0;
+                require(Probe::ArmStride(24816)==52 && Probe::ArmStride(10029)==52 &&
+                    Probe::ArmStride(23724)==52 && Probe::ArmStride(11559)==40 &&
+                    !Probe::ArmStride(15864) && !Probe::ArmStride(11250) &&
+                    !Probe::ArmStride(28350) && !Probe::ArmStride(24816,1),"Resistance arms only");
+            require(Probe::SpecialistSection(false,13524,0) && !Probe::SpecialistSection(false,31524,0) &&
+                    Probe::SpecialistSection(true,96,47438) && !Probe::SpecialistSection(true,13524,0) &&
+                    !Probe::SpecialistSection(false,96,47438),"separate Specialist torso and glass");
+            require(Probe::ArmStride(18168)==52 && Probe::ArmStride(11088)==52 &&
+                    Probe::ArmStride(19224)==40 && Probe::ArmStride(4248,19224)==40 &&
+                    !Probe::ArmStride(4248,39052),"First Order arms preserve legs");
+            require(Probe::HeavyShroud(960,0,BF2VR::GripProfiles::Find(37932)) &&
+                    !Probe::HeavyShroud(960,0,BF2VR::GripProfiles::Find(42204)) &&
+                    !Probe::HeavyShroud(960,26508,BF2VR::GripProfiles::Find(37932)) &&
+                    !Probe::HeavyShroud(960,0,-1),"Heavy shroud restricted to active Heavy");
+            require(Probe::Barrel(1152,144)==1 && Probe::Barrel(1152,77304)==2 &&
+                    Probe::Barrel(672,0)==4 && Probe::Barrel(672,672)==8 &&
+                    !Probe::Barrel(1152,0) && !Probe::Barrel(144,0),"Heavy barrel sections exclude glass");
+            for(const auto& a:Probe::attachments) {
+                require(Probe::AttachmentSection(a.count,a.start,a.stride,a.offset,a.vertexBytes,a.indexBytes) &&
+                        !Probe::AttachmentSection(a.count,a.start,a.stride,a.offset+4,a.vertexBytes,a.indexBytes) &&
+                        !Probe::AttachmentSection(a.count,a.start,a.stride,a.offset,a.vertexBytes+4,a.indexBytes),
+                        "weapon attachment buffer guards");
+            }
+            require(Probe::AttachmentSection(240,4200,44,70620,93008,18840) &&
+                    Probe::AttachmentSection(72,4440,44,73876,93008,18840) &&
+                    Probe::AttachmentSection(96,47438,40,572440,838720,236248) &&
+                    !Probe::AttachmentSection(96,47438,40,0,838720,236248) &&
+                    !Probe::AttachmentSection(240,4200,44,70620,93008,18842),"Resistance lens sections");
+            for(const auto& part:Probe::weapons)if(part.count==id && part.format==24)++hits;
+                require(hits==1,"each default infantry grip has one primary draw");
+            }
             for(const auto& part:Probe::weapons) {
                 require(Probe::Weapon(part.count,part.start)==&part && !Probe::ArmStride(part.count,part.start),
                         "unique weapon layout separate from arms");

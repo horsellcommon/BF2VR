@@ -7,6 +7,8 @@
 #include <array>
 #include <mutex>
 #include <istream>
+#include <fstream>
+#include <filesystem>
 #include <CameraAnchor.h>
 #include <DirectXMath.h>
 
@@ -61,7 +63,86 @@ inline VisibilityProbe visibilityProbe;
 
 // Calibrate the grip relative to the centre of the head, then express the
 // same rigid motion about each eye so rotation does not change stereo spacing.
+struct GripProfiles {
+    // Stable primary draw IDs, in faction and infantry class order.
+    static constexpr unsigned ids[]={26481,35433,13437,30393,18468,23106,14919,51315,
+        34788,29769,22536,26508,46089,41955,28506,41799,42204,37932,15999,57507,
+        16401,46443,15285,16620};
+    static constexpr int count=std::size(ids);
+    static inline std::atomic_int active{-1};
+    static inline std::atomic<uint64_t> values[count]{};
+    static inline std::atomic_int status{0};
+    using Trim=std::array<int,6>; // 5 mm / 1 degree increments
+    static int Find(unsigned id) {
+        for(int i=0;i<count;++i)if(ids[i]==id)return i;
+        return -1;
+    }
+    // Absolute F7 trims. Saved profiles override these without adding them twice.
+    static Trim Default(int i) {
+        if(i<0 || i>=count)return {};
+        switch(ids[i]) {
+        case 35433:return {0,-1,-1};
+        case 30393:return {0,-1,-2};
+        case 14919:return {0,-2,4};
+        case 51315:return {0,-2,-3};
+        case 34788:return {0,2,2};
+        case 29769:return {0,2,4};
+        case 15999:return {0,-1,-1};
+        case 57507:return {0,-1,0};
+        case 46443:return {0,0,-2};
+        default:return {};
+        }
+    }
+    static Trim Read(int i) {
+        Trim t{};
+        if(i<0 || i>=count)return t;
+        const auto bits=values[i].load();
+        for(int j=0;j<6;++j)t[j]=int(int8_t(bits>>(8*j)));
+        return t;
+    }
+    static void Set(int i,Trim t) {
+        uint64_t bits=0;
+        for(int j=0;j<6;++j)bits|=uint64_t(uint8_t(std::clamp(t[j],-60,60)))<<(8*j);
+        values[i]=bits;
+    }
+    static void Adjust(int i,int axis,int step) {
+        if(i<0 || i>=count || axis<0 || axis>=6)return;
+        auto t=Read(i);t[axis]=step?t[axis]+step:Default(i)[axis];
+        Set(i,t);status=1;
+    }
+    static void Load(const std::filesystem::path& path) {
+        for(int i=0;i<count;++i)Set(i,Default(i));
+        std::ifstream in(path);unsigned id;Trim t{};
+        while(in>>id>>t[0]>>t[1]>>t[2]>>t[3]>>t[4]>>t[5]) {
+            const int i=Find(id);if(i>=0)Set(i,t);
+        }
+    }
+    static void Save(const std::filesystem::path& path) {
+        if(status.exchange(0)!=1)return;
+        auto temp=path;temp+=L".tmp";
+        std::ofstream out(temp);
+        for(int i=0;i<count;++i) {
+            auto t=Read(i);if(t==Default(i))continue;
+            out<<ids[i];for(auto n:t)out<<' '<<n;
+            out<<'\n';
+        }
+        out.close();
+        if(!out || !MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) {
+            int expected=0;status.compare_exchange_strong(expected,-1);
+        }
+    }
+    static Matrix4 Transform(Vec4 pivot,const Trim& t) {
+        using namespace DirectX;
+        XMFLOAT4 q;
+        XMStoreFloat4(&q,XMQuaternionRotationRollPitchYaw(XMConvertToRadians(float(t[3])),
+            XMConvertToRadians(float(-t[4])),XMConvertToRadians(float(-t[5]))));
+        XrView v{XR_TYPE_VIEW};v.pose.orientation={q.x,q.y,q.z,q.w};
+        v.pose.position={pivot.x+.005f*t[0],pivot.y+.005f*t[1],pivot.z-.005f*t[2]};
+        return fromOpenXR(v);
+    }
+};
 struct WeaponMotion {
+    GripProfiles::Trim profile{};
     Matrix4 reference{},filtered{};
     XrTime lastTime=0;
     bool calibrated=false;
@@ -111,6 +192,7 @@ struct WeaponMotion {
             if((nextMode^pairMode)&Absolute) {lastTime=0;reference=local;}
             pairMode=nextMode;
             pivot=Pivot(pivotCm.load());
+            profile=GripProfiles::Read(GripProfiles::active.load());
             // Filter physical motion in tracking space so head turns have no filter lag.
             const auto sample=(pairMode&Absolute)?grip:local;
             if((pairMode&Raw) || !time || !lastTime || time<lastTime || time-lastTime>150000000)
@@ -145,7 +227,7 @@ struct WeaponMotion {
                 auto target=filtered;
                 // Optional controller-local trim in metres, shared by both eyes.
                 if(pairMode&FixedPivot) {
-                    Matrix4 trim{{1,0,0,0},{0,1,0,0},{0,0,1,0},pivot};
+                    auto trim=GripProfiles::Transform(pivot,profile);
                     target=ComposeRigid(target,trim);
                 }
                 delta=ComposeRigid(InverseRigid(eye),target);
@@ -180,9 +262,19 @@ public:
     static inline std::atomic<ULONGLONG> until{0};
     static inline std::atomic_bool requested=false,hideArms=false;
     static unsigned ArmStride(unsigned count,unsigned start=0) {
+        if(count==56640 && start==21388)return 56; // Imperial Specialist gloves
+        if(count==4248 && start==19224)return 40; // First Order sleeve, legs start at 39052
         if(start)return count==17346 && start==11736 ? 52 : 0;
         // Confirmed desktop colour draws. No shader IDs or session addresses.
         switch(count) {
+        case 14502:return 44; // Clone sleeves
+        case 27246: case 36504:return 64; // Clone Officer gloves and sleeves
+        case 9165:return 52; // Imperial Officer sleeves
+        case 21387:return 56; // Imperial Specialist sleeves
+        case 18168: case 11088: return 52; // First Order gloves
+        case 19224: return 40; // First Order armour
+        case 24816: case 10029: case 23724: return 52; // Resistance gloves and sleeves
+        case 11559: return 40;
         case 11736: case 12072: case 9741: return 52;
         case 25854: return 44; // Separatist droid, combined hands and arms
         case 12312: return 64;
@@ -194,6 +286,36 @@ public:
     // Only observed blaster parts. Unknown equipment keeps its native transform.
     struct PartLayout { unsigned count,start,stride,format; };
     static constexpr PartLayout weapons[]={
+        // Empire Heavy
+        {1914,0,40,24},{35433,1914,40,24},
+        // Empire Officer
+        {13437,0,40,24},
+        // Empire Specialist
+        {11070,0,40,24},{30393,11070,40,24},
+        // Republic Assault
+        {18468,0,44,24},
+        // Republic Heavy
+        {23106,0,52,24},
+        // Republic Officer
+        {14919,0,48,24},
+        // Republic Specialist
+        {51315,0,40,24},
+        // First Order Assault
+        {42204,0,44,24},
+        // First Order Heavy
+        {1152,144,44,24},{37932,1296,44,24},{672,0,44,24},
+        // First Order Officer
+        {15999,0,44,24},
+        // First Order Specialist
+        {576,0,40,24},{57507,624,40,24},
+        // Resistance Assault
+        {16401,0,44,24},{1656,0,44,24},{4200,0,44,24},
+        // Resistance Heavy
+        {432,1920,44,24},{1920,0,44,24},{46443,2352,44,24},
+        // Resistance Officer
+        {15285,0,48,24},
+        // Resistance Specialist
+        {9945,37492,40,24},{16620,0,40,24},{20871,16620,40,24},
         {192,29010,40,24},{28506,0,40,24},{504,28506,40,26},{28698,29202,20,34},
         {72,46090,44,24},{46089,0,44,24},{46161,46162,20,34},
         {96,240,40,24},{41955,666,40,24},{240,0,40,24},{330,336,40,26},
@@ -208,6 +330,46 @@ public:
         for(const auto& part:weapons)if(part.count==count && part.start==start)return &part;
         return nullptr;
     }
+    // Glass and secondary barrel passes can use different render targets.
+    struct Section { unsigned count,start,stride,offset,vertexBytes,indexBytes; };
+    static constexpr Section attachments[]={
+        // Imperial and Clone Specialist scope glass
+        {96,41464,40,530600,845360,188220},{96,51316,40,729680,956240,222804},
+        {240,4200,44,70620,93008,18840},{72,4440,44,73876,93008,18840},
+        {96,47438,40,572440,838720,236248},
+        // First Order Assault
+        {144,42204,44,645964,822224,178380},
+        // Heavy
+        {144,0,44,0,845872,164444},{1152,144,44,1452,845872,164444},
+        {1152,77304,28,818648,845872,164444},{38076,39228,20,672408,845872,164444},
+        {672,0,44,0,14176,2688},{672,672,20,11616,14176,2688},
+        // Specialist
+        {48,576,40,8240,1045936,254752},{576,115688,24,998760,1045936,254752}
+    };
+    static const Section* Attachment(unsigned count,unsigned start) {
+        switch(count) {
+        case 240: case 72: case 96: case 144: case 1152: case 38076: case 672: case 48: case 576:
+            for(const auto& a:attachments)if(count==a.count && start==a.start)return &a;
+        }
+        return nullptr;
+    }
+    static bool AttachmentSection(unsigned count,unsigned start,unsigned stride,unsigned offset,
+                                  unsigned vertexBytes,unsigned indexBytes) {
+        auto* a=Attachment(count,start);
+        return a && a->stride==stride && a->offset==offset &&
+               a->vertexBytes==vertexBytes && a->indexBytes==indexBytes;
+    }
+    static bool MatchesAttachment(ID3D11DeviceContext* context,unsigned count,unsigned start) {
+        if(!Attachment(count,start))return false;
+        Ptr<ID3D11Buffer> vb,ib;
+        UINT stride=0,offset=0,indexOffset=0;DXGI_FORMAT format{};
+        context->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
+        context->IAGetIndexBuffer(&ib,&format,&indexOffset);
+        if(!vb || !ib || indexOffset || format!=DXGI_FORMAT_R16_UINT)return false;
+        D3D11_BUFFER_DESC vertices{},indices{};
+        vb->GetDesc(&vertices);ib->GetDesc(&indices);
+        return AttachmentSection(count,start,stride,offset,vertices.ByteWidth,indices.ByteWidth);
+    }
     static bool MatchesLayout(ID3D11DeviceContext* context,unsigned expected,unsigned format) {
         if(!expected)return false;
         Ptr<ID3D11Buffer> vb;UINT stride=0,offset=0;
@@ -219,6 +381,35 @@ public:
         D3D11_RENDER_TARGET_VIEW_DESC desc{};target->GetDesc(&desc);
         return static_cast<unsigned>(desc.Format)==format;
     }
+    // Temporary Heavy visibility check. Only exact captured sections qualify.
+    static inline std::atomic<ULONGLONG> barrelUntil{0};
+    static inline std::atomic_uint barrelMask{0};
+    // Heavy shroud shares count/start with another weapon's 40-byte section.
+    static bool HeavyShroud(unsigned count,unsigned start,int profile) {
+        return count==960 && start==0 && profile==GripProfiles::Find(37932);
+    }
+    static unsigned Barrel(unsigned count,unsigned start) {
+        if(count==1152)return start==144?1u:start==77304?2u:0u;
+        if(count==672)return start==0?4u:start==672?8u:0u;
+        return 0;
+    }
+    static inline std::atomic_uint barrelSeen{0},barrelApplied{0};
+    static inline std::atomic<ULONGLONG> specialistUntil{0};
+    static inline std::atomic_bool testGlass{false};
+    static inline std::atomic_uint testMatches{0};
+    static bool SpecialistSection(bool glass,unsigned count,unsigned start) {
+        return glass ? count==96 && start==47438 : count==13524 && start==0;
+    }
+    static bool SpecialistCheck(ID3D11DeviceContext* context,unsigned count,unsigned start) {
+        const auto end=specialistUntil.load();
+        if(!end || GripProfiles::active!=GripProfiles::Find(16620))return false;
+        const bool glass=testGlass.load();
+        if(!SpecialistSection(glass,count,start) || GetTickCount64()>=end)return false;
+        if(glass ? !MatchesAttachment(context,count,start) :
+            !MatchesLayout(context,40,DXGI_FORMAT_R10G10B10A2_UNORM))return false;
+        ++testMatches;
+        return true;
+    }
     static inline bool tracking=false;
     bool controllerOrientation=false;
     void SetMotion(const Matrix4& value,bool preserveOrigin=false,float focal=0,bool direct=false) {
@@ -228,7 +419,15 @@ public:
         motion.y.w=preserveOrigin?1.f:0.f;
         dirty=true;
     }
-    void NextFrame(){draws=0;}
+    int observed=-1;
+    void Observe(unsigned count) {
+        const int i=GripProfiles::Find(count);
+        if(i>=0)observed=i;
+    }
+    void NextFrame(){
+        GripProfiles::active=observed;
+        observed=-1;draws=0;
+    }
     HRESULT Initialize(ID3D11Device* device,ID3D11DeviceContext* immediate) {
         Ptr<ID3D11Device1> dev;
         HRESULT hr=device->QueryInterface(IID_PPV_ARGS(&dev));if(FAILED(hr))return hr;
@@ -259,7 +458,7 @@ void CS(uint i:SV_GroupIndex) {
         float3x3 moved=mul(rot,nativeView);
         float3 translationDelta=dt.xyz;
         if(dz.w!=0) {
-            // This blaster's handle vertices are rigidly weighted to bone 6.
+            // Default infantry blasters share the bone 6 grip frame.
             uint n,stride; bones.GetDimensions(n,stride);
             uint base=asuint(instanceData[12].x);
             if(n<21 || base>n-21){result[i]=row;return;}
@@ -319,7 +518,7 @@ void CS(uint i:SV_GroupIndex) {
         b.ByteWidth=1280;
         return device->CreateBuffer(&b,nullptr,&constant);
     }
-    template<class Draw> void Run(Draw&& draw,bool hide=false,bool model=false) {
+    template<class Draw> void Run(Draw&& draw,bool hide=false,bool model=false,unsigned barrel=0) {
         if(!constant || draws>=16){draw();return;}
         Ptr<ID3D11Buffer> source;UINT first=0,count=0;
         ctx->VSGetConstantBuffers1(2,1,&source,&first,&count);
@@ -335,6 +534,7 @@ void CS(uint i:SV_GroupIndex) {
                a.Buffer.NumElements<13 || b.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER ||
                b.Format!=DXGI_FORMAT_UNKNOWN){draw();return;}
         }
+        if(barrel)barrelApplied.fetch_or(barrel);
         ++draws;
         Ptr<ID3DDeviceContextState> prev;
         ctx->SwapDeviceContextState(state.Get(),&prev);

@@ -144,6 +144,9 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
         }
     }
 #ifdef BF2VR_DIAGNOSTICS
+    // Read once so StopWeapon.flag still disables tracking for the current session.
+    WeaponProbe::requested=!Runtime::desktopAuditOnly &&
+        GetFileAttributesW((folder/L"EnableWeaponTracking.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     if(Runtime::desktopAuditOnly && GetFileAttributesW((folder/L"ObserveMarkerCamera.flag").c_str())!=INVALID_FILE_ATTRIBUTES)MarkerCameraAudit::Initialize();
 #endif
     Runtime::enabled=true;
@@ -196,6 +199,31 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
                 Logging::Log("[WEAPON] Three-second desktop shift requested");
             }
             if(!Runtime::desktopAuditOnly) {
+                const auto barrelEnd=WeaponProbe::barrelUntil.load();
+                if(barrelEnd && GetTickCount64()>=barrelEnd) {
+                    WeaponProbe::barrelMask=0;
+                    WeaponProbe::barrelUntil=0;
+                    std::ofstream(folder/L"BarrelCheck.log",std::ios::app)
+                        <<"seen "<<WeaponProbe::barrelSeen.load()<<" transformed "<<WeaponProbe::barrelApplied.load()<<'\n';
+                } else if(!barrelEnd && DeleteFileW((folder/L"CheckBarrel.flag").c_str())) {
+                    WeaponProbe::barrelSeen=0;
+                    WeaponProbe::barrelApplied=0;
+                    WeaponProbe::barrelMask=16;
+                    WeaponProbe::barrelUntil=GetTickCount64()+3000;
+                }
+                const auto end=WeaponProbe::specialistUntil.load();
+                if(end && GetTickCount64()>=end) {
+                    WeaponProbe::specialistUntil=0;
+                    Logging::Log(std::format("[PARTS] Specialist restored after {} matches",WeaponProbe::testMatches.load()));
+                } else if(!end) {
+                    const bool glass=DeleteFileW((folder/L"CheckGlass.flag").c_str())!=0;
+                    if(glass || DeleteFileW((folder/L"CheckTorso.flag").c_str())) {
+                        WeaponProbe::testGlass=glass;
+                        WeaponProbe::testMatches=0;
+                        WeaponProbe::specialistUntil=GetTickCount64()+3000;
+                        Logging::Log(glass?"[PARTS] Specialist glass check":"[PARTS] Specialist torso check");
+                    }
+                }
                 const auto modeFile=folder/L"WeaponTrial.txt";
                 if(GetFileAttributesW(modeFile.c_str())!=INVALID_FILE_ATTRIBUTES) {
                     std::ifstream input(modeFile);

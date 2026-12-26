@@ -1,4 +1,5 @@
 #include <VrOptions.h>
+#include <WeaponProbe.h>
 #include <FrameBlitter.h>
 #include <Runtime.h>
 #include <MenuInput.h>
@@ -27,7 +28,11 @@ constexpr std::array options{
 constexpr std::array effectLabels{L"Local reflections",L"Screen-space ray tracing",L"Motion blur",
     L"TAA rejection factor",L"Lens distortion",L"Depth of field blur",L"Sky lighting",L"Outdoor lighting",L"Post-process AA"};
 static_assert(effectLabels.size()==std::size(Runtime::effects));
-std::atomic_bool effectsPage=false;
+std::atomic_int page=0;
+constexpr std::array gripLabels{L"Left / Right",L"Down / Up",L"Back / Forward",
+    L"Pitch down / up",L"Yaw left / right",L"Roll left / right"};
+constexpr std::array factions{L"Empire",L"Republic",L"Separatists",L"Rebels",L"First Order",L"Resistance"};
+constexpr std::array classes{L"Assault",L"Heavy",L"Officer",L"Specialist"};
 bool Available(int i) {
     if(i==Runtime::aaRow)return Runtime::aaAvailable;
     return (i==1 || i==4 || i==5) ? Runtime::postAvailable.load() : Runtime::worldAvailable.load();
@@ -58,9 +63,12 @@ float Value(int row) {
 }
 bool RefreshTexture(ID3D11DeviceContext* context,int row) {
 #ifdef BF2VR_DIAGNOSTICS
-    const bool effects=effectsPage.load();
+    const int current=page.load();
+    const bool effects=current==2,weapon=current==1;
+    const int id=GripProfiles::active.load();
+    const auto trim=GripProfiles::Read(id);
     std::array<std::wstring,effectLabels.size()> lines;
-    const int count=static_cast<int>(effects?effectLabels.size():options.size());
+    const int count=static_cast<int>(weapon?gripLabels.size():effects?effectLabels.size():options.size());
 #else
     std::array<std::wstring,options.size()> lines;
     constexpr int count=static_cast<int>(options.size());
@@ -70,10 +78,22 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     std::wstring text;
     const wchar_t* title=L"BF2VR OPTIONS";
 #ifdef BF2VR_DIAGNOSTICS
-    title=effects ? L"BF2VR EFFECTS    [Tab] Options" : L"BF2VR OPTIONS    [Tab] Effects";
+    title=effects ? L"BF2VR EFFECTS    [Tab] Options" : L"BF2VR OPTIONS    [Tab] Weapon";
+    std::wstring heading;
+    if(weapon) {
+        heading=id<0?L"Weapon unavailable":std::format(L"{} {}",factions[id/4],classes[id%4]);
+        heading+=GripProfiles::status<0?L"   Save failed":L"   [Tab] Effects";
+        title=heading.c_str();text+=heading;
+    }
 #endif
     for(int i=0;i<count;++i) {
 #ifdef BF2VR_DIAGNOSTICS
+        if(weapon) {
+            std::wstring value=L"Equip a tracked blaster";
+            if(id>=0)value=i<3?std::format(L"{:+.1f} cm",trim[i]*.5f):std::format(L"{:+d} degrees",trim[i]);
+            lines[i]=std::format(L"{}     {}",gripLabels[i],value);
+            text+=lines[i];continue;
+        }
         if(effects) {
             std::wstring state=L"Unavailable";
             if(Available(i)) {
@@ -145,7 +165,12 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
 }
 }
 
-void VrOptions::Initialize(const std::filesystem::path& directory) {folder=directory;}
+void VrOptions::Initialize(const std::filesystem::path& directory) {
+    folder=directory;
+#ifdef BF2VR_DIAGNOSTICS
+    GripProfiles::Load(folder/L"WeaponOffsets.txt");
+#endif
+}
 
 bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     if(!Runtime::enabled || Runtime::desktopAuditOnly || (message!=WM_KEYDOWN && message!=WM_KEYUP))return false;
@@ -157,12 +182,17 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
 #ifdef BF2VR_DIAGNOSTICS
     if(key==VK_TAB) {
         if(message==WM_KEYDOWN && !(flags&(1ll<<30))) {
-            effectsPage=!effectsPage.load();
+            page=(page.load()+1)%3;
             selected=0;
         }
         return true;
     }
-    if(effectsPage && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
+    if(page==1 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
+        if(message==WM_KEYDOWN && key!=VK_RETURN)
+            GripProfiles::Adjust(GripProfiles::active,selected,key=='R'?0:key==VK_LEFT?-1:1);
+        return true;
+    }
+    if(page==2 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
         const int i=selected;
         if(message==WM_KEYDOWN && key!=VK_RETURN && (key=='R' || Available(i))) {
             if(i==3) Runtime::taaPercent=key=='R'?100:std::clamp(Runtime::taaPercent.load()+(key==VK_LEFT?-25:25),0,100);
@@ -182,7 +212,8 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     const int row=selected;
     int count=static_cast<int>(options.size());
 #ifdef BF2VR_DIAGNOSTICS
-    if(effectsPage)count=static_cast<int>(effectLabels.size());
+    if(page==1)count=static_cast<int>(gripLabels.size());
+    if(page==2)count=static_cast<int>(effectLabels.size());
 #endif
     if(key==VK_UP || key==VK_DOWN)
         selected=(row+count+(key==VK_UP?-1:1))%count;
@@ -192,9 +223,15 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     return true;
 }
 
+#ifdef BF2VR_DIAGNOSTICS
+bool VrOptions::WeaponPage() {return page==1;}
+#endif
 bool VrOptions::IsVisible() {return visible;}
 
 bool VrOptions::Update() {
+#ifdef BF2VR_DIAGNOSTICS
+    if(GripProfiles::status==1)GripProfiles::Save(folder/L"WeaponOffsets.txt");
+#endif
     if(recenter.exchange(false)) {
         std::lock_guard lock(Runtime::mutex);
         BF2Service::ResetCameraAnchor(true);
@@ -249,7 +286,7 @@ bool VrOptions::Draw(ID3D11Device* device,ID3D11DeviceContext* context,
 }
 void VrOptions::Shutdown() {
 #ifdef BF2VR_DIAGNOSTICS
-    effectsPage=false;selected=0;
+    page=0;selected=0;
     Runtime::taaPercent=100;
     for(int i=0;i<static_cast<int>(effectLabels.size());++i)Runtime::effects[i]=Runtime::defaultEffect(i);
 #endif
