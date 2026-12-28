@@ -208,6 +208,14 @@ int main() {
             require(BF2VR::BoltPreviewParts(false,false)==3 && BF2VR::BoltPreviewParts(true,false)==1 &&
                     BF2VR::BoltPreviewParts(false,true)==2 && BF2VR::BoltPreviewParts(true,true)==0,
                     "independent visual paths");
+            BF2VR::CoolingWindow burstWindow;
+            burstWindow.Shot(1,100);burstWindow.Shot(1,300);
+            require(!burstWindow.Active(1,500),"short burst");
+            burstWindow.Shot(1,500);
+            require(!burstWindow.Active(1,595) && burstWindow.Active(1,596) &&
+                !burstWindow.Active(2,600) && !burstWindow.Active(1,3500),"burstWindow window and weapon");
+            burstWindow.Shot(1,1100);
+            require(!burstWindow.Active(1,1300),"burst reset");
             BF2VR::WeaponRay rifle{},heavy{},other{};
             auto tip=aimCamera;tip.o={0,.049f,.301f,1};
             float trail[4]{};

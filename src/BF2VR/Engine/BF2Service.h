@@ -30,6 +30,8 @@ class BF2Service {
     static void RefreshMainView();
 #ifdef BF2VR_DIAGNOSTICS
     static void StartEffectAudit();
+    static bool CoolingActive(uintptr_t weapon);
+    static bool VentPose(uintptr_t weapon,const Matrix4& grip,Matrix4& source,Matrix4& target);
     static bool FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target);
     static bool ShotVisible(uintptr_t weapon);
     static void PrepareFlashGrip(uintptr_t weapon,const Matrix4& grip);

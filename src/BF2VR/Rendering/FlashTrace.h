@@ -51,18 +51,21 @@ inline bool ReadArgs(ID3D11DeviceContext* ctx,UINT flags){
     ctx->Unmap(staging.Get(),0);
     return true;
 }
-constexpr unsigned block=40*4*64;
+// Desktop vent sampling includes the scenery batches sharing the particle ring.
+constexpr unsigned block=256*4*64;
+inline bool ventMode{};
+inline unsigned delayMs{};
 inline Microsoft::WRL::ComPtr<ID3D11Buffer> vertices;
-inline unsigned char bytes[16][block];
-inline Row draws[16];
+inline unsigned char bytes[96][block];
+inline Row draws[96];
 inline unsigned num{};
 struct Aim {int eye;float x,y,z,u,v;};
 inline Aim aims[10];
 inline void CaptureVertices(ID3D11DeviceContext* ctx,ID3D11Buffer* vb,const Row& r){
     if(!vb||r.kind!=2||r.instances!=1||r.base||r.first||r.stride!=64||
-       (r.count!=204&&r.count!=240)||r.start%6||r.offset%64)return;
+       (ventMode ? (!r.count||r.count%6||r.count>1536) : (r.count!=204&&r.count!=240))||r.start%6||r.offset%64)return;
     std::lock_guard guard(lock);
-    if(!frame||frame!=r.frame||num>=16)return;
+    if(!frame||frame!=r.frame||num>=96)return;
     D3D11_BUFFER_DESC desc{};vb->GetDesc(&desc);
     const UINT length=r.count/6*256;
     if(desc.ByteWidth<length||r.offset>desc.ByteWidth-length)return;
@@ -88,7 +91,7 @@ inline bool BeginFlash(){
     std::lock_guard guard(lock);
     static ULONGLONG last{};
     const auto now=GetTickCount64();
-    if(sample>=8 || waitFrames || ready || frame || now-last<350)return false;
+    if(ventMode||sample>=8 || waitFrames || ready || frame || now-last<350)return false;
     last=now;
     num=used=dropped=captured=0;remaining=6;
     shotStart=shots;flashStart=flashes;
@@ -97,6 +100,26 @@ inline bool BeginFlash(){
     return suppressed;
 }
 
+// Called from desktop Present only. Observe keys, leaving game input untouched.
+inline void VentTick(bool down,bool baseline){
+    static bool held{};
+    static ULONGLONG began{};
+    static unsigned next=6;
+    constexpr unsigned delays[]={0,80,180,320,520,800};
+    const auto now=GetTickCount64();
+    const bool edge=(down||baseline)&&!held;
+    held=down||baseline;
+    if(edge && next==6){began=now;next=baseline?5:0;if(baseline)began-=800;}
+    if(next>=6||now-began<delays[next])return;
+    std::lock_guard guard(lock);
+    if(frame||ready||waitFrames||sample>=32)return;
+    ventMode=true;
+    delayMs=unsigned(now-began);
+    num=used=dropped=captured=0;remaining=1;
+    shotStart=shots;flashStart=flashes;
+    frame=++sample*10;
+    ++next;
+}
 inline unsigned endShots{},endFlashes{};
 inline thread_local uintptr_t deferredContext{},deferredTexture{};
 inline void Bind(ID3D11DeviceContext* ctx,UINT first,UINT count,ID3D11ShaderResourceView* const* views){
@@ -149,9 +172,10 @@ inline void Save(const std::filesystem::path& folder){
         n=used;batch=sample;lost=dropped;s0=shotStart;s1=endShots;f0=flashStart;f1=endFlashes;
     }
     // The render thread leaves the array untouched while ready is set.
-    std::ofstream geo(folder/("FlashGeometry"+std::to_string(batch)+".csv"));
+    std::ofstream geo(folder/((ventMode?"VentGeometry":"FlashGeometry")+std::to_string(batch)+".csv"));
     geo<<"frame,texture,eye,x,y,z,u,v,vertex";
     for(int j=0;j<16;++j)geo<<",word"<<j;
+    if(ventMode)geo<<",draw,delayMs";
     geo<<'\n';
     for(unsigned i=0;i<num;++i){
         const auto& r=draws[i];const auto& a=aims[r.frame%10];
@@ -159,6 +183,7 @@ inline void Save(const std::filesystem::path& folder){
             unsigned words[16];memcpy(words,bytes[i]+k*64,64);
             geo<<r.frame<<','<<r.texture<<','<<a.eye<<','<<a.x<<','<<a.y<<','<<a.z<<','<<a.u<<','<<a.v<<','<<k;
             for(auto w:words)geo<<','<<w;
+            if(ventMode)geo<<','<<i<<','<<delayMs;
             geo<<'\n';
         }
     }

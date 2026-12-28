@@ -489,6 +489,7 @@ void FreeFlash(safetyhook::Context& ctx){
 }
 struct ShotSample { uintptr_t weapon{}; ULONGLONG time{}; };
 ShotSample lastShot{};
+CoolingWindow coolingWindow{};
 std::atomic<unsigned> nearbyShots{},ownedShots{},aimedShots{},baselineShots{},initCalls{};
 void AimRifle(safetyhook::Context& ctx){
     if(!Runtime::enabled||!aimReady||Runtime::desktopAuditOnly)return;
@@ -538,6 +539,7 @@ void AimRifle(safetyhook::Context& ctx){
     {
         std::lock_guard guard(gripLock);
         lastShot={weapon,GetTickCount64()};
+        coolingWindow.Shot(weapon,lastShot.time);
     }
     ++FlashTrace::shots;
     ++aimedShots;
@@ -852,6 +854,20 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
 }
 }
 // Only the short visual is attached to the current per-eye weapon.
+bool BF2Service::CoolingActive(uintptr_t weapon){
+    std::lock_guard guard(gripLock);
+    return coolingWindow.Active(weapon,GetTickCount64());
+}
+bool BF2Service::VentPose(uintptr_t weapon,const Matrix4& grip,Matrix4& source,Matrix4& target){
+    Matrix4 model{};uintptr_t equipped{};
+    if(!WeaponPoses(model,source,equipped)||equipped!=weapon)return false;
+    std::lock_guard lock(Runtime::mutex);
+    WeaponPlacement placement{};
+    if(!HasCurrentHudProjection()||!ValidRigid(hudEye)||
+       !PlaceWeapon(ComposeRigid(hudEye,grip),model,source,placement))return false;
+    target=placement.muzzle;
+    return ValidRigid(target)&&PositionError(source.o,target.o)<16.f;
+}
 bool BF2Service::FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target){
     std::lock_guard lock(Runtime::mutex);
     if(!HasCurrentHudProjection()||!ValidRigid(hudEye))return false;

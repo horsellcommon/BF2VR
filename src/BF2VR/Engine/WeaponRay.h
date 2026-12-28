@@ -4,7 +4,22 @@
 #include <algorithm>
 #include <cstdint>
 namespace BF2VR {
+// The final shot precedes automatic cooling. Only permit the local particle
+// filter after a burst, and leave the near tracer and flash interval alone.
+struct CoolingWindow {
+    uintptr_t weapon{};
+    uint64_t last{};
+    unsigned burst{};
+    void Shot(uintptr_t id,uint64_t now){
+        burst=(weapon==id && now-last<=400)?(std::min)(burst+1,3u):1;
+        last=now;weapon=id;
+    }
+    bool Active(uintptr_t id,uint64_t now)const{
+        return id && id==weapon && burst>=3 && now-last>=96 && now-last<3000;
+    }
+};
 #ifdef BF2VR_DIAGNOSTICS
+inline std::atomic<uint64_t> ventUntil{};
 inline std::atomic<int> boreMm{0};
 inline std::atomic<uint64_t> triggerDown{},fireSent{},firstShotMs{},dispatchMs{};
 #endif

@@ -91,7 +91,7 @@ int main() {
             row.start=12;row.offset=512;
             FT::CaptureVertices(context.Get(),buf.Get(),row);
             require(FT::num==1 && FT::ReadVertices(context.Get(),0) && FT::bytes[0][0]==42 &&
-                FT::bytes[0][FT::block-4]==73,"flash vertex offset and bounds");
+                FT::bytes[0][160*64-4]==73,"flash vertex offset and bounds");
             BF2VR::FlashAnchor anchor;
             require(anchor.Initialize(device.Get(),context.Get()),"flash shader");
             // Replay both aligned and independently based particle buffers.
@@ -119,6 +119,36 @@ int main() {
                 require(restored.Get()==source && offset==256,"flash restore");
             }
             context->ClearState();
+            FT::ventMode=true;
+            for(unsigned i=0;i<20;++i){
+                auto* v=fixture+64+i*16;
+                v[0]=i>=16?0x40000000:0;v[1]=v[2]=v[14]=0;
+                v[12]=0x593d5c00;v[13]=0x38005577;v[15]=0x38003c00;
+                if(i<4){v[12]=0x256e256e;v[13]=0x34cc256e;v[15]=0x39993c00;}
+                else if(i<8){v[12]=0x3f363f36;v[13]=0x3f36;v[15]=0x3c003c00;}
+                else if(i<12)v[12]=0;
+            }
+            context->UpdateSubresource(buf.Get(),0,nullptr,fixture,0,0);
+            auto* native=buf.Get();UINT step=64,begin=256;
+            context->IASetVertexBuffers(0,1,&native,&step,&begin);
+            BF2VR::FlashAnchor::Vent pose{{0,0,0,1},{1,0,0,0},{0,1,0,0},{0,0,1,0}};
+            auto checkVent=[&]{
+                ComPtr<ID3D11Buffer> moved;UINT s{},o{};
+                context->IAGetVertexBuffers(0,1,&moved,&s,&o);
+                FT::num=0;row.start=1776;row.offset=0;row.count=30;
+                FT::CaptureVertices(context.Get(),moved.Get(),row);
+                require(FT::num==1 && FT::ReadVertices(context.Get(),0),"vent readback");
+                for(unsigned i=0;i<20;++i){
+                    float x{};memcpy(&x,FT::bytes[0]+64*i,4);
+                    require(x==(i>=16?2.f:(i>=8&&i<12?0.f:.25f)),"local vent filtering");
+                }
+            };
+            require(anchor.Run(30,1776,.25f,0,0,checkVent,&pose),"vent draw");
+            FT::num=0;row.count=42;row.offset=256;row.start=786;
+            FT::CaptureVertices(context.Get(),buf.Get(),row);
+            row.count=43;FT::CaptureVertices(context.Get(),buf.Get(),row);
+            require(FT::num==1 && FT::ReadVertices(context.Get(),0),"vent quad range");
+            FT::ventMode=false;
             FT::num=0;FT::vertices.Reset();
             FT::frame=0;FT::captured=0;FT::staging.Reset();
         }

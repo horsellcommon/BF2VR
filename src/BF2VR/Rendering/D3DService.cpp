@@ -62,10 +62,12 @@ WeaponProbe weaponProbe;
 FlashAnchor flashAnchor;
 WeaponMotion weaponMotion;
 WeaponRay barrelRay{};Matrix4 barrelGrip{};Vec2 barrelAim{};uintptr_t barrelWeapon{};
-bool barrelValid=false;
+bool barrelValid=false,automaticCooling=false;
 uint64_t barrelRevision=0;
 int barrelEye=-1;
 void UpdateWeaponMotion(bool ready) {
+    if(GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState('R')&0x8000))
+        ventUntil=GetTickCount64()+1400;
     barrelValid=false;
     const bool wasTracking=WeaponProbe::tracking;
     WeaponProbe::tracking=false;
@@ -101,6 +103,7 @@ void UpdateWeaponMotion(bool ready) {
             }
         }
     }
+    automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
     BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
     if(!WeaponProbe::tracking)weaponMotion.calibrated=false;
     if(wasTracking!=WeaponProbe::tracking)
@@ -400,6 +403,26 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         Vec4 tip{};
         if(BF2Service::FlashTarget(barrelWeapon,barrelRay.origin,tip)&&
            flashAnchor.Run(count,start,tip.x,tip.y,tip.z,original))return;
+    }
+    if(kind==2 && count && count<=240 && count%6==0 && instances==1 && !base && !first &&
+       context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
+       barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
+       (automaticCooling || GetTickCount64()<ventUntil.load()) && !(GetAsyncKeyState(VK_F2)&0x8000)){
+        static uint64_t revision{};
+        static int eye=-1;
+        static uintptr_t weapon{};
+        static Matrix4 source{},target{};
+        static bool valid=false;
+        if(revision!=barrelRevision||eye!=barrelEye||weapon!=barrelWeapon){
+            revision=barrelRevision;eye=barrelEye;weapon=barrelWeapon;
+            valid=BF2Service::VentPose(weapon,barrelGrip,source,target);
+        }
+        if(valid){
+            const auto m=ComposeRigid(target,InverseRigid(source));
+            const FlashAnchor::Vent pose{{source.o.x,source.o.y,source.o.z,1},
+                {m.x.x,m.x.y,m.x.z,0},{m.y.x,m.y.y,m.y.z,0},{m.z.x,m.z.y,m.z.z,0}};
+            if(flashAnchor.Run(count,start,target.o.x,target.o.y,target.o.z,original,&pose))return;
+        }
     }
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
     if(Runtime::desktopAuditOnly && context==D3DService::pContext && kind==2 &&
@@ -891,8 +914,15 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     const auto& o=barrelRay.origin;
                     aim={int(barrelEye),o.x,o.y,o.z,trail[0],trail[1]};
                 }
+                if(Runtime::desktopAuditOnly && FlashTrace::frame){
+                    Matrix4 model{},socket{};uintptr_t weapon{};
+                    if(BF2Service::WeaponPoses(model,socket,weapon) && ValidRigid(socket))
+                        aim={2,socket.o.x,socket.o.y,socket.o.z,0,0};
+                }
                 FlashTrace::Present(pContext,aim);
             }
+            if(Runtime::desktopAuditOnly && GetForegroundWindow()==gameWindow && !FlashTrace::frame)
+                FlashTrace::VentTick((GetAsyncKeyState('R')&0x8000)!=0,(GetAsyncKeyState(VK_F3)&0x8000)!=0);
             weaponProbe.NextFrame();
             MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
