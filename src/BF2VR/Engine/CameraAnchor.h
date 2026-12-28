@@ -59,6 +59,11 @@ public:
     bool Native(Matrix4& output) const { if(!nativeValid)return false;output=native;return true; }
     void Reset() { nativeValid=lastValid=referenceValid=false; }
     void Recenter() { referenceValid=false; }
+    bool PreviewEye(const Matrix4& eye,const Matrix4& center,Matrix4& output,float scale) const {
+        if(!nativeValid||!referenceValid)return false;
+        auto preview=*this;
+        return preview.Apply(native,eye,center,output,scale);
+    }
     bool Apply(const Matrix4& candidate,const Matrix4& eye,const Matrix4& center,Matrix4& output,float unitsPerMeter=1.f) {
         if(!std::isfinite(unitsPerMeter)||unitsPerMeter<.5f||unitsPerMeter>2.f)return false;
         if(!ValidRigid(candidate)||!ValidRigid(eye)||!ValidRigid(center))return false;

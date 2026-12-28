@@ -122,6 +122,11 @@ DWORD WINAPI MainThread(void*) {
         FreeConsole();
         return 1;
     }
+#ifdef BF2VR_DIAGNOSTICS
+    // Install while callbacks are inert, before OpenXR and graphics initialization.
+    if(GetFileAttributesW((folder/L"ObserveEffects.flag").c_str())!=INVALID_FILE_ATTRIBUTES)
+        BF2Service::StartEffectAudit();
+#endif
     if(Runtime::desktopAuditOnly) {
         Runtime::cameraEnabled=false;Runtime::visualEnabled=false;Runtime::poseEnabled=false;
         Logging::Log("[CORE] DESKTOP AUDIT ONLY: no OpenXR session, camera hooks or controller hooks");
@@ -184,6 +189,9 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
         const bool optionsChanged=VrOptions::Update();
         if (++controlPoll >= 50 || optionsChanged) {
             controlPoll = 0;
+#ifdef BF2VR_DIAGNOSTICS
+            BF2Service::ReportEffects(folder);
+#endif
             ReadHorizontalScale(folder);
             float lookSpeed=Runtime::defaultQuestTurnSpeed;char lookTrailing=0;
             std::ifstream lookFile(folder/L"TurnSpeed.txt");

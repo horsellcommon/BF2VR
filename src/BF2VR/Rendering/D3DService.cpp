@@ -43,6 +43,9 @@
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
 #include <WeaponProbe.h>
+#include <WeaponRay.h>
+#include "FlashTrace.h"
+#include "FlashAnchor.h"
 #endif
 #include <UiAnchorTransform.h>
 namespace BF2VR {
@@ -56,8 +59,14 @@ bool capturePending=false;
 EyeStripTrace eyeTrace,sourceTrace,rotatedTrace;
 RotationTrace rotation;
 WeaponProbe weaponProbe;
+FlashAnchor flashAnchor;
 WeaponMotion weaponMotion;
+WeaponRay barrelRay{};Matrix4 barrelGrip{};Vec2 barrelAim{};uintptr_t barrelWeapon{};
+bool barrelValid=false;
+uint64_t barrelRevision=0;
+int barrelEye=-1;
 void UpdateWeaponMotion(bool ready) {
+    barrelValid=false;
     const bool wasTracking=WeaponProbe::tracking;
     WeaponProbe::tracking=false;
     if(!WeaponProbe::requested)weaponMotion.calibrated=false;
@@ -80,8 +89,19 @@ void UpdateWeaponMotion(bool ready) {
             weaponProbe.SetMotion(delta,(weaponMotion.pairMode&WeaponMotion::PreserveOrigin)!=0,focal,
                 (weaponMotion.pairMode&WeaponMotion::ControllerOrientation)!=0);
             WeaponProbe::tracking=true;
+            const int profile=GripProfiles::active.load();
+            WeaponRay ray{};Matrix4 model{},muzzle{};
+            if(profile>=0 && profile<GripProfiles::count &&
+               (weaponMotion.pairMode&WeaponMotion::ControllerOrientation) &&
+               (weaponMotion.pairMode&WeaponMotion::ModelGrip) &&
+               BF2Service::WeaponPoses(model,muzzle,barrelWeapon) && MakeWeaponRay(delta,model,muzzle,ray) && PreviewAim(ray,focal,barrelAim)) {
+                barrelRevision=OpenXRService::poseRevision;
+                barrelEye=OpenXRService::RenderEye();
+                barrelRay=ray;barrelGrip=delta;barrelValid=true;
+            }
         }
     }
+    BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
     if(!WeaponProbe::tracking)weaponMotion.calibrated=false;
     if(wasTracking!=WeaponProbe::tracking)
         Logging::Log(WeaponProbe::tracking?"[WEAPON] Right grip tracking active":"[WEAPON] Native view restored");
@@ -354,12 +374,33 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
 }
 
 thread_local bool insideNativeDraw=false;
+#ifdef BF2VR_DIAGNOSTICS
+SafetyHookInline indirectHooks[4];
+template<unsigned Slot> void TraceIndirect(ID3D11DeviceContext* ctx,ID3D11Buffer* args,UINT offset){
+    if(Runtime::enabled && !insideNativeDraw)
+        FlashTrace::Draw(ctx,ctx==D3DService::pContext,4+(Slot%2),0,0,offset,0,0);
+    if constexpr(Slot==1){
+        if(Runtime::enabled && !insideNativeDraw && ctx==D3DService::pContext)
+            FlashTrace::CaptureArgs(ctx,args,offset);
+    }
+    indirectHooks[Slot].unsafe_call<void>(ctx,args,offset);
+}
+#endif
 template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,[[maybe_unused]] unsigned first,Draw&& original) {
     if(!Runtime::enabled || insideNativeDraw) {original();return;}
     struct Guard {Guard(){insideNativeDraw=true;}~Guard(){insideNativeDraw=false;}} guard;
 #ifdef BF2VR_DIAGNOSTICS
     if(rotation.active.load(std::memory_order_relaxed))
         (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
+    FlashTrace::Draw(context,context==D3DService::pContext,kind,count,instances,start,base,first);
+    if(kind==2 && (count==204||count==240) && instances==1 && !base && !first &&
+       context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
+       barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
+       !(GetAsyncKeyState(VK_F4)&0x8000)){
+        Vec4 tip{};
+        if(BF2Service::FlashTarget(barrelWeapon,barrelRay.origin,tip)&&
+           flashAnchor.Run(count,start,tip.x,tip.y,tip.z,original))return;
+    }
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
     if(Runtime::desktopAuditOnly && context==D3DService::pContext && kind==2 &&
        instances==1 && base==0 && first==0 && visibilityProbe.Hide(context,count,start))return;
@@ -482,9 +523,37 @@ void SaveAuditSurfaces() {
     Logging::Log("[HUD_AUDIT] Candidate surfaces saved to "+folder.string()+"; colour-clipped previews, not final HUD classification");
 }
 #endif
+std::vector<unsigned> hudEvidence;
 void RecordDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances) {
     if(insideHudTransform || !auditActive || context!=D3DService::pContext)return;
     std::lock_guard lock(Runtime::mutex);
+    // Automatic discovery must see late HUD draws even on busy maps.
+    // Keep the limits on manual diagnostic captures only.
+    if(Runtime::enabled && auditActive && startupSelection) {
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+        context->OMGetRenderTargets(1,&target,nullptr);
+        if(!target)return;
+        D3D11_RENDER_TARGET_VIEW_DESC view{};target->GetDesc(&view);
+        if(view.Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)return;
+        const auto row=SnapshotDraw(context,kind,count,instances);
+        if(row.depth || !row.blend || row.width<640 || row.height<480)return;
+        size_t index=0;
+        while(index<auditSurfaces.size() && auditSurfaces[index].Get()!=target.Get())++index;
+        if(index==auditSurfaces.size()){auditSurfaces.push_back(target);hudEvidence.resize(index+1);}
+        if(hudEvidence[index]==3)return;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ctx;
+        if(FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx))))return;
+        UINT counts[3]{},strides[3]{};
+        ID3D11Buffer* buffers[3]{};UINT offsets[3]{};
+        ctx->VSGetConstantBuffers1(0,3,buffers,offsets,counts);
+        for(auto* buffer:buffers)if(buffer)buffer->Release();
+        ctx->IAGetVertexBuffers(0,3,buffers,strides,offsets);
+        for(auto* buffer:buffers)if(buffer)buffer->Release();
+        const bool world=UiAnchorTransform::WorldLayer(counts[1],counts[2],strides[1],strides[2]);
+        if(world)hudEvidence[index]|=1;
+        if(UiAnchorTransform::AimLayer(world,counts[0],strides[0]))hudEvidence[index]|=2;
+        return;
+    }
     if(Runtime::enabled && auditActive && auditDrawCount<8192) {
         ++auditDrawCount;
         const auto row=SnapshotDraw(context,kind,count,instances);
@@ -507,18 +576,19 @@ void FinishDrawAudit() {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> backbuffer;
         D3D11_TEXTURE2D_DESC screen{};
         if(D3DService::pSwapChain && SUCCEEDED(D3DService::pSwapChain->GetBuffer(0,IID_PPV_ARGS(&backbuffer))))backbuffer->GetDesc(&screen);
-        int selected=-1;bool ambiguous=false;
+        int last=-1,lastComplete=-1;unsigned matches=0,complete=0;
         for(size_t i=0;i<auditSurfaces.size();++i) {
             Microsoft::WRL::ComPtr<ID3D11Resource> resource;auditSurfaces[i]->GetResource(&resource);
             Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;D3D11_TEXTURE2D_DESC desc{};
             D3D11_RENDER_TARGET_VIEW_DESC view{};auditSurfaces[i]->GetDesc(&view);
             if(SUCCEEDED(resource.As(&texture)))texture->GetDesc(&desc);
             if(HudStartupSelection::Matches(static_cast<unsigned>(view.Format),desc.Width,desc.Height,screen.Width,screen.Height)) {
-                if(selected>=0)ambiguous=true;
-                selected=static_cast<int>(i);
+                ++matches;last=static_cast<int>(i);
+                if(hudEvidence[i]==3){++complete;lastComplete=last;}
             }
         }
-        const uintptr_t key=selected>=0 && !ambiguous ? reinterpret_cast<uintptr_t>(auditSurfaces[selected].Get()) : 0;
+        const int selected=HudStartupSelection::Choose(matches,complete,last,lastComplete);
+        const uintptr_t key=selected>=0 ? reinterpret_cast<uintptr_t>(auditSurfaces[selected].Get()) : 0;
         if(startupConfirmation.Confirm(key)) {
             if(auditSurfaces[selected].Get()!=selectedHudTarget.Get()) {
                 selectableSurfaces=auditSurfaces;D3DService::SelectHudSurface(selected);
@@ -529,7 +599,7 @@ void FinishDrawAudit() {
         } else if(++startupFrames>=8) {
             startupSelection=false;
             nextHudDiscovery=uiPlacementFrame+30;
-            Logging::Log("[HUD_STARTUP] UI target not uniquely confirmed; waiting for a stable target");
+            Logging::Log(std::format("[HUD_STARTUP] Pending confirmation: candidates={} full={} both_layouts={} size={}x{}",auditSurfaces.size(),matches,complete,screen.Width,screen.Height));
         } else auditPending=true;
         auditSurfaces.clear();return;
     }
@@ -678,6 +748,9 @@ void D3DService::RequestHudPreview(const std::filesystem::path& file) {
 #endif
 namespace {
 void TrackHudResources(ID3D11DeviceContext* context,UINT first,UINT count,ID3D11ShaderResourceView* const* views) {
+#ifdef BF2VR_DIAGNOSTICS
+    if(context!=D3DService::pContext)FlashTrace::Bind(context,first,count,views);
+#endif
     if(!insideHudTransform && context==D3DService::pContext && Runtime::enabled && hudEnabled && views &&
        first<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && count<=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT-first) {
         std::lock_guard lock(Runtime::mutex);
@@ -810,6 +883,16 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
         if (Runtime::enabled && (swapChain == pSwapChain || MatchesGameSwapchain(swapChain, pDevice, gameWindow))) {
 #ifdef BF2VR_DIAGNOSTICS
             gamePresent = true;
+            if(FlashTrace::frame||FlashTrace::waitFrames){
+                FlashTrace::Aim aim{-1};
+                float trail[4]{};
+                if(barrelValid && barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
+                   NearTrail(barrelRay,1.f/std::tan(Runtime::cameraFov.load()*.00872664626f),trail)){
+                    const auto& o=barrelRay.origin;
+                    aim={int(barrelEye),o.x,o.y,o.z,trail[0],trail[1]};
+                }
+                FlashTrace::Present(pContext,aim);
+            }
             weaponProbe.NextFrame();
             MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
@@ -883,13 +966,29 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             }
                         }
 #endif
+                        Vec2 mark{8,8};float segment[4]{};bool showShot=false;
                         bool guardEligible=desc.BufferCount==3 && desc.SwapEffect==DXGI_SWAP_EFFECT_DISCARD;
 #ifdef BF2VR_DIAGNOSTICS
+                        const bool current=barrelValid && WeaponProbe::tracking &&
+                            barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye();
+                        const bool gameplay=current && AllowGameplayHudTransform();
+                        BF2Service::PublishEffectGrip(gameplay?barrelWeapon:0,barrelGrip);
+                        if(gameplay){
+                            mark=barrelAim;
+                            showShot=BF2Service::ShotVisible(barrelWeapon) && NearTrail(barrelRay,1.f/std::tan(Runtime::cameraFov.load()*.00872664626f),segment);
+                        }
+                        static unsigned total=0,valid=0,visible=0;
+                        ++total;valid+=current;visible+=std::abs(mark.x)<1 && std::abs(mark.y)<1;
+                        if(total==300) {
+                            Logging::Log(std::format("[BARREL] current={} visible={} of 300 NDC=({:.3f},{:.3f})",valid,visible,mark.x,mark.y));
+                            total=valid=visible=0;
+                        }
                         guardEligible=guardEligible && !OpenXRService::sourcePair && !Runtime::swapCapturedEyes;
 #endif
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
                             OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair,
-                            guardEligible ? OpenXRService::RenderEye() : -1);
+                            guardEligible ? OpenXRService::RenderEye() : -1,mark.x,mark.y,showShot?segment:nullptr,
+                            0.f);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));
@@ -953,7 +1052,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
 #ifdef BF2VR_DIAGNOSTICS
                 auditRows.clear();auditRows.reserve(8192);
 #endif
-                auditSurfaces.clear();auditPending=false;auditActive=true;
+                auditSurfaces.clear();hudEvidence.clear();auditPending=false;auditActive=true;
             }
         }
     }
@@ -1018,6 +1117,7 @@ int D3DService::CaptureResources() {
     const HRESULT blitHr = frameBlitter->Initialize(pDevice, pContext);
     if (FAILED(blitHr)) { Logging::Log("[D3D11] Isolated frame-copy pipeline unavailable", static_cast<int>(blitHr)); return -1; }
 #ifdef BF2VR_DIAGNOSTICS
+    if(!flashAnchor.Initialize(pDevice,pContext))Logging::Log("[FLASH] Anchor unavailable");
     if(FAILED(weaponProbe.Initialize(pDevice,pContext)))
         Logging::Log("[WEAPON] Weapon transform unavailable");
 #endif
@@ -1034,11 +1134,19 @@ int D3DService::Initialize() {
     if(InstallGraphicsHook(indexedHook,methods[12],reinterpret_cast<void*>(IndexedDetour),"DrawIndexed audit"))auditMethods|=2;
     if(InstallGraphicsHook(indexedInstancedHook,methods[20],reinterpret_cast<void*>(IndexedInstancedDetour),"DrawIndexedInstanced audit"))auditMethods|=4;
     if(InstallGraphicsHook(instancedHook,methods[21],reinterpret_cast<void*>(InstancedDetour),"DrawInstanced audit"))auditMethods|=8;
+#ifdef BF2VR_DIAGNOSTICS
+    InstallGraphicsHook(indirectHooks[0],methods[39],reinterpret_cast<void*>(TraceIndirect<0>),"Indexed indirect FX audit");
+    InstallGraphicsHook(indirectHooks[1],methods[40],reinterpret_cast<void*>(TraceIndirect<1>),"Indirect FX audit");
+#endif
     hudHookReady=InstallGraphicsHook(resourcesHook,methods[8],reinterpret_cast<void*>(ResourcesDetour),"PS resource HUD transform");
     if(Runtime::desktopAuditOnly || Runtime::hudAnchorsEnabled) {
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> deferred;
         if(SUCCEEDED(pDevice->CreateDeferredContext(0,&deferred))) {
             auto** dm=*reinterpret_cast<void***>(deferred.Get());
+#ifdef BF2VR_DIAGNOSTICS
+            if(dm[39]!=methods[39])InstallGraphicsHook(indirectHooks[2],dm[39],reinterpret_cast<void*>(TraceIndirect<2>),"Deferred indexed indirect FX audit");
+            if(dm[40]!=methods[40])InstallGraphicsHook(indirectHooks[3],dm[40],reinterpret_cast<void*>(TraceIndirect<3>),"Deferred indirect FX audit");
+#endif
             if(dm[8]!=methods[8])InstallGraphicsHook(deferredResourcesHook,dm[8],reinterpret_cast<void*>(DeferredResources),"Alternate PS resource entry");
             if(dm[13]!=methods[13])InstallGraphicsHook(deferredDrawHook,dm[13],reinterpret_cast<void*>(DeferredDraw),"Deferred Draw metadata");
             if(dm[12]!=methods[12])InstallGraphicsHook(deferredIndexedHook,dm[12],reinterpret_cast<void*>(DeferredIndexed),"Deferred DrawIndexed metadata");

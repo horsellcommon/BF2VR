@@ -3,6 +3,8 @@
 #include <EyeReadback.h>
 #ifdef BF2VR_DIAGNOSTICS
 #include <EyeStripTrace.h>
+#include <FlashTrace.h>
+#include <FlashAnchor.h>
 #endif
 #include <DrawAudit.h>
 #include <HudTransform.h>
@@ -35,6 +37,9 @@ int main() {
         require(!BF2VR::HudOverlayDepthIndependent(true,&depthState),
                 "HUD overlay rejects active stencil testing");
         BF2VR::HudStartupSelection startup;
+        require(startup.Choose(0,0,-1,-1)==-1 && startup.Choose(1,0,9,-1)==9 &&
+                startup.Choose(2,1,10,9)==9 && startup.Choose(2,2,10,10)==-1 &&
+                startup.Choose(2,0,10,-1)==-1,"late HUD target and ambiguous layouts");
         require(!BF2VR::HudStartupSelection::NeedsRediscovery(10,9,9) &&
                 !BF2VR::HudStartupSelection::NeedsRediscovery(10,8,8) &&
                 BF2VR::HudStartupSelection::NeedsRediscovery(10,7,9) &&
@@ -65,6 +70,59 @@ int main() {
         ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
         require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
             &device, nullptr, &context)), "software D3D11 device");
+#ifdef BF2VR_DIAGNOSTICS
+        {
+            namespace FT=BF2VR::FlashTrace;
+            const UINT values[]={6,28,0,3,6,42,12,4};
+            D3D11_BUFFER_DESC desc{};desc.ByteWidth=sizeof(values);desc.MiscFlags=D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+            D3D11_SUBRESOURCE_DATA data{};data.pSysMem=values;
+            ComPtr<ID3D11Buffer> buf;
+            require(SUCCEEDED(device->CreateBuffer(&desc,&data,&buf)),"indirect argument fixture");
+            FT::frame=10;
+            for(UINT off:{0u,16u,20u,3u})FT::CaptureArgs(context.Get(),buf.Get(),off);
+            require(FT::captured==2 && FT::ReadArgs(context.Get(),0) && FT::records[0].instances==28 &&
+                FT::records[1].instances==42 && FT::records[1].instanceStart==4,"two GPU argument ranges and bounds");
+            unsigned fixture[41*64]{};fixture[64]=42;fixture[41*64-1]=73;
+            desc={};desc.ByteWidth=sizeof(fixture);desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+            data.pSysMem=fixture;buf.Reset();
+            require(SUCCEEDED(device->CreateBuffer(&desc,&data,&buf)),"flash fixture");
+            FT::Row row{10,2,240,1,6};row.stride=64;row.offset=256;
+            FT::CaptureVertices(context.Get(),buf.Get(),row);
+            row.start=12;row.offset=512;
+            FT::CaptureVertices(context.Get(),buf.Get(),row);
+            require(FT::num==1 && FT::ReadVertices(context.Get(),0) && FT::bytes[0][0]==42 &&
+                FT::bytes[0][FT::block-4]==73,"flash vertex offset and bounds");
+            BF2VR::FlashAnchor anchor;
+            require(anchor.Initialize(device.Get(),context.Get()),"flash shader");
+            // Replay both aligned and independently based particle buffers.
+            for(unsigned start:{6u,786u,480u,660u})
+            for(unsigned n:{136u,160u}){
+                for(unsigned i=0;i<n;++i){
+                    auto* v=fixture+64+i*16;
+                    v[0]=0;v[12]=i<80?0x5d6469f8:i<120?0x65dc71ea:i<132?0x622d6df8:i<136?0x51085c38:0x71df7e21;
+                    v[15]=0x38003c00;
+                }
+                context->UpdateSubresource(buf.Get(),0,nullptr,fixture,0,0);
+                auto* source=buf.Get();UINT stride=64,offset=256;
+                context->IASetVertexBuffers(0,1,&source,&stride,&offset);
+                auto check=[&]{
+                    ComPtr<ID3D11Buffer> moved;UINT s{},o{};
+                    context->IAGetVertexBuffers(0,1,&moved,&s,&o);
+                    FT::num=0;row.start=start;row.offset=0;row.count=n/4*6;
+                    FT::CaptureVertices(context.Get(),moved.Get(),row);
+                    require(o==0 && FT::num==1 && FT::ReadVertices(context.Get(),0) &&
+                        FT::bytes[0][3]==0x3e && FT::bytes[0][(n-1)*64+3]==0x3e,"flash translation");
+                };
+                require(anchor.Run(n/4*6,start,.25f,0,0,check),"flash draw");
+                ComPtr<ID3D11Buffer> restored;
+                context->IAGetVertexBuffers(0,1,&restored,&stride,&offset);
+                require(restored.Get()==source && offset==256,"flash restore");
+            }
+            context->ClearState();
+            FT::num=0;FT::vertices.Reset();
+            FT::frame=0;FT::captured=0;FT::staging.Reset();
+        }
+#endif
         BF2VR::FrameBlitter blitter;
         require(SUCCEEDED(blitter.Initialize(device.Get(), context.Get())), "isolated blitter setup");
         D3D11_TEXTURE2D_DESC desc{};
@@ -170,6 +228,35 @@ int main() {
             const bool correct = row[4] == 0xff0000ff && row[27] == 0xff00ff00;
             context->Unmap(staging.Get(), 0);
             require(correct, "left/right pixels preserved while scaling and resizing source");
+            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,-.75f,.5f)), "aim overlay");
+            context->CopyResource(staging.Get(),output.Get());
+            require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)), "aim readback");
+            row=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+4*mapped.RowPitch);
+            const bool placed=row[4]==0xff00ff00 && row[10]==0xff0000ff;
+            context->Unmap(staging.Get(),0);
+            require(placed,"green mark at projected position");
+#ifdef BF2VR_DIAGNOSTICS
+            const float shot[]={.03125f,-.0625f,.78125f,-.0625f};
+            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,8,8,shot)),"shot overlay");
+            context->CopyResource(staging.Get(),output.Get());
+            require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)), "shot readback");
+            row=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+8*mapped.RowPitch);
+            const bool lit=row[16]!=row[31] && row[20]!=row[31];
+            context->Unmap(staging.Get(),0);
+            require(lit,"shot origin and trail illuminated");
+            // Pixel (20,8) is 20 reference pixels above the tracer, outside its halo.
+            const float offset[]={.28125f,-.099537f,.78125f,-.099537f};
+            auto flashPixel=[&](float strength){
+                require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,8,8,offset,strength)),"flash pass");
+                context->CopyResource(staging.Get(),output.Get());
+                require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)),"flash readback");
+                auto pixel=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+8*mapped.RowPitch)[20];
+                context->Unmap(staging.Get(),0);
+                return pixel;
+            };
+            const auto dark=flashPixel(0),bright=flashPixel(1);
+            require((bright&255u)>(dark&255u)+45 && flashPixel(0)==dark,"flash visible beyond trail and clears");
+#endif
         }
 #ifdef BF2VR_DIAGNOSTICS
         {

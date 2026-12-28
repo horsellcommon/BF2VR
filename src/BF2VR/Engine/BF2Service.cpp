@@ -19,14 +19,21 @@
 #include <Runtime.h>
 #include <Timing.h>
 #include <CameraAnchor.h>
+#include <WeaponRay.h>
 #include <VisualOverrides.h>
 #include <AimProjection.h>
 #include <unordered_map>
 #include <intrin.h>
 #include <format>
+#ifdef BF2VR_DIAGNOSTICS
+#include "../Rendering/FlashTrace.h"
+#endif
 #include <fstream>
 #include <iomanip>
 #include <vector>
+#include <string_view>
+#include <cctype>
+#include <algorithm>
 
 namespace BF2VR {
 namespace {
@@ -323,6 +330,765 @@ const Matrix4& CurrentHudImageProjection() {
     return HudImageProjection(hudSourceProjection, hudProjection, Runtime::nativeSubmissionFov && !hudTrial);
 }
 }
+
+// Local infantry only. Read both transforms together and reject a despawn or swap.
+static bool LocalWeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& owner,uintptr_t& equipped,uintptr_t* localPlayer=nullptr) {
+    const auto base=GameAddress(0x140000000);
+    auto word=[](uintptr_t address) {
+        uintptr_t value{};
+        return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),
+                                 &value,sizeof(value),nullptr) ? value : uintptr_t{};
+    };
+    auto child=[&](uintptr_t parent,uintptr_t offset,uintptr_t type) {
+        const auto address=parent ? word(parent+offset) : 0;
+        return address && word(address)==base+type ? address : uintptr_t{};
+    };
+    const auto context=child(base,0x3ee9a28,0x2fc3fe0);
+    const auto manager=child(context,0x58,0x319da60);
+    const auto player=child(manager,0x568,0x319db58);
+    const auto soldier=child(player,0x210,0x322e178);
+    const auto component=child(soldier,0xa00,0x3147358);
+    const auto weapon=child(soldier,0xa28,0x3146678);
+    struct Pair { Matrix4 model; unsigned char gap[0x60]; Matrix4 muzzle; } pair{};
+    static_assert(offsetof(Pair,muzzle)==0xa0);
+    if(!component||!weapon||!ReadProcessMemory(GetCurrentProcess(),
+       reinterpret_cast<const void*>(component+0x2e0),&pair,sizeof(pair),nullptr)||
+       word(player+0x210)!=soldier||word(soldier+0xa00)!=component||word(soldier+0xa28)!=weapon)return false;
+    if(localPlayer)*localPlayer=player;
+    model=pair.model;muzzle=pair.muzzle;owner=soldier;equipped=weapon;
+    return true;
+}
+
+bool BF2Service::WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped) {
+    uintptr_t owner{};
+    return LocalWeaponPoses(model,muzzle,owner,equipped);
+}
+
+#ifdef BF2VR_DIAGNOSTICS
+namespace {
+struct EffectGrip { uintptr_t weapon{}; Matrix4 world{}; ULONGLONG at{}; Matrix4 previous{}; float dt{}; };
+std::atomic<unsigned> advancedFlash{};
+void AdvanceFlash(const EffectGrip& grip,const Matrix4& local,Vec4& origin){
+    if(!(GetAsyncKeyState(VK_F3)&0x8000))return;
+    constexpr float lead=.032f;
+    if(LeadFlash(grip.previous,local,grip.dt,lead,origin))++advancedFlash;
+}
+EffectGrip effectGrip{},flashGrip{};
+std::atomic<unsigned> earlyFlash{};
+EffectGrip FlashPoseLocked(){
+    if(effectGrip.weapon && flashGrip.weapon==effectGrip.weapon &&
+       GetTickCount64()-flashGrip.at<=50){
+        ++earlyFlash;
+        return flashGrip;
+    }
+    return effectGrip;
+}
+std::mutex gripLock;
+std::atomic<bool> aimReady{},vrFxReady{};
+std::atomic<unsigned> previewMode{3};
+std::atomic<bool> auditOtherEffects{};
+SafetyHookMid visualSpawnHook;
+struct VisualEvent {
+    char asset[144]{};
+    Matrix4 pose{};
+    uintptr_t caller{}, registers[8]{};
+    ULONGLONG time{};
+    bool cooling{}, eligible{}, shifted{};
+    unsigned parts{3};
+    bool projectile{};
+    float speed{},startError{},nativeDot{},trackedDot{};
+};
+constexpr unsigned visualCapacity=2048;
+struct VisualBatch {
+    VisualEvent events[visualCapacity]{};
+    unsigned count{};
+};
+std::mutex visualLock;
+VisualBatch visualBuffers[2]{};
+unsigned writing{};
+std::atomic<unsigned> visualCalls{},visualDropped{};
+bool CoolingAsset(std::string_view path) {
+    for(std::string_view token:{"cool","heat","vent","reload","steam"})
+        if(std::search(path.begin(),path.end(),token.begin(),token.end(),
+            [](unsigned char a,unsigned char b){return std::tolower(a)==b;})!=path.end())return true;
+    return false;
+}
+// Compare the requested position against the queued effect immediately
+// before dispatch. Match once by asset and position, with a short lifetime.
+SafetyHookMid dispatchProbe[2];
+struct DispatchSample {
+    uintptr_t asset{};
+    ULONGLONG time{};
+    Vec4 native{},requested{};
+    bool flash{},shifted{};
+    Vec4 delta{};
+    Matrix4 motion{};
+    unsigned parts{3};
+    uintptr_t weapon{};
+    Matrix4 gripToFlash{};
+};
+std::atomic<unsigned> flashFollow{},flashFallback{};
+std::mutex dispatchLock;
+DispatchSample pending[64]{};
+unsigned pendingIndex{};
+struct DispatchCounts { unsigned seen{},baseline{},shifted{},original{},other{},secondary{},separate{}; };
+DispatchCounts dispatchCounts[2]{};
+float PositionError(Vec4 a,Vec4 b){
+    const float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+    return x*x+y*y+z*z;
+}
+SafetyHookMid comparisonHook;
+void CompareFlash(safetyhook::Context& ctx){
+    if(!Runtime::enabled||!aimReady||!ctx.rdx||ctx.rbp<0x60)return;
+    EffectGrip grip{};
+    {
+        std::lock_guard guard(gripLock);
+        grip=effectGrip;
+    }
+    if(!grip.weapon||GetTickCount64()-grip.at>80)return;
+    auto read=[](uintptr_t address,auto& dst){
+        return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),&dst,sizeof(dst),nullptr);
+    };
+    uintptr_t name{},weapon{},soldier{};
+    constexpr char asset[]="FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red";
+    char label[sizeof(asset)]{};
+    Matrix4 pose{},model{},socket{};
+    if(!read(ctx.rdx+0x18,name)||!read(name,label)||memcmp(label,asset,sizeof(asset))||
+       !read(ctx.rbp-0x60,pose)||!ValidRigid(pose)||!LocalWeaponPoses(model,socket,soldier,weapon)||
+       weapon!=grip.weapon||!ValidRigid(socket)||PositionError(socket.o,pose.o)>.015f*.015f||
+       ComposeRigid(InverseRigid(socket),pose).z.y>=-.97f)return;
+    DWORD pid{};
+    GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if(pid==GetCurrentProcessId() && FlashTrace::BeginFlash()){
+        ctx.rdx=0;
+        ctx.rip=GameAddress(0x14187f5aa);
+    }
+}
+SafetyHookMid rifleInit,flashSelection;
+std::atomic<unsigned> replacedFlash{},originalFlash{};
+// Match the stack-local descriptor already placed at the tracked socket.
+// Keep the native asset and its normal lifetime. Leave the optional handle
+// empty as initialized by the engine, without copying or releasing a handle.
+struct PendingFlash {uintptr_t descriptor{},asset{};ULONGLONG time{};};
+thread_local PendingFlash pendingFlash{};
+template<class T> bool ReadFx(uintptr_t address,T& value);
+void FreeFlash(safetyhook::Context& ctx){
+    auto request=pendingFlash;
+    pendingFlash={};
+    if(!request.descriptor || !Runtime::enabled || request.descriptor!=ctx.rbp+0x170 ||
+       GetTickCount64()-request.time>30)return;
+    uintptr_t asset{};unsigned handle{};
+    if(!ReadFx(request.descriptor+0x98,asset)||asset!=request.asset||
+       !ReadFx(request.descriptor+0x40,handle)||handle)return;
+    // Preserve the original 16-byte store before skipping just the handle copy.
+    static_assert(sizeof(ctx.xmm13)==16);
+    memcpy(reinterpret_cast<void*>(ctx.rbp+0x240),&ctx.xmm13,16);
+    ctx.rip=GameAddress(0x14187f57e);
+    ++FlashTrace::flashes;
+    ++replacedFlash;
+}
+struct ShotSample { uintptr_t weapon{}; ULONGLONG time{}; };
+ShotSample lastShot{};
+std::atomic<unsigned> nearbyShots{},ownedShots{},aimedShots{},baselineShots{},initCalls{};
+void AimRifle(safetyhook::Context& ctx){
+    if(!Runtime::enabled||!aimReady||Runtime::desktopAuditOnly)return;
+    ++initCalls;
+    EffectGrip grip{};
+    {
+        std::unique_lock lock(gripLock,std::try_to_lock);
+        if(!lock||!effectGrip.weapon||GetTickCount64()-effectGrip.at>80)return;
+        grip=effectGrip;
+    }
+    // Only on the descriptor branch, immediately after the three instance
+    // fields have been initialized. Never change shared weapon or shot data.
+    if(!ctx.rdi||!ctx.rbx||ctx.r15!=ctx.rdi+0x1a0)return;
+    auto field=[&](uintptr_t offset){return reinterpret_cast<void*>(ctx.rdi+offset);};
+    Vec4 start{},tip{},velocity{};
+    memcpy(&start,field(0x1e0),sizeof(start));
+    memcpy(&tip,field(0x210),sizeof(tip));
+    memcpy(&velocity,field(0x1a0),sizeof(velocity));
+    if(!(PositionError(tip,grip.world.o)<16.f))return;
+    Matrix4 model{},socket{};
+    uintptr_t soldier{},weapon{},player{},shooter{};
+    if(!LocalWeaponPoses(model,socket,soldier,weapon,&player)||weapon!=grip.weapon||
+       !(PositionError(tip,socket.o)<.065f*.065f))return;
+    ++nearbyShots;
+    memcpy(&shooter,reinterpret_cast<void*>(ctx.rbx),sizeof(shooter));
+    if(shooter!=player && shooter!=soldier)return;
+    ++ownedShots;
+    if(auto sent=fireSent.exchange(0)){
+        const auto elapsed=GetTickCount64()-sent;
+        if(elapsed<2000)firstShotMs=elapsed+1;
+    }
+    DWORD pid{};
+    GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if(pid!=GetCurrentProcessId()||!(PositionError(start,tip)<4.f))return;
+    WeaponPlacement placement{};
+    Vec4 next{};
+    if(!PlaceWeapon(grip.world,model,socket,placement)||
+       !RedirectRifle(socket,placement.muzzle,velocity,next))return;
+    if(GetAsyncKeyState(VK_F6)&0x8000){++baselineShots;return;}
+    const auto& o=placement.muzzle.o;
+    if(!(PositionError(o,tip)<16.f))return;
+    start={o.x,o.y,o.z,start.w};
+    tip={o.x,o.y,o.z,tip.w};
+    memcpy(field(0x1e0),&start,sizeof(start));
+    memcpy(field(0x210),&tip,sizeof(tip));
+    memcpy(field(0x1a0),&next,sizeof(next));
+    {
+        std::lock_guard guard(gripLock);
+        lastShot={weapon,GetTickCount64()};
+    }
+    ++FlashTrace::shots;
+    ++aimedShots;
+}
+// Queue processing and its nested emitter calls are synchronous on the
+// same worker. Require the exact packet and expire it on constructor return.
+SafetyHookMid emitterProbe,createdProbe;
+struct ActiveEffect { uintptr_t packet{}; DispatchSample sample{}; };
+thread_local ActiveEffect activeEffect{};
+struct EffectResult {
+    unsigned created{},empty{},attached{},emitters{},native{},shifted{},other{},components{},paramUpdates{},poseUpdates{};
+};
+EffectResult results[2][2]{};
+template<class T> bool ReadFx(uintptr_t address,T& value){
+    return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),&value,sizeof(value),nullptr);
+}
+void ObserveEmitter(safetyhook::Context& ctx){
+    if(!Runtime::enabled||!activeEffect.packet||ctx.r15!=activeEffect.packet||
+       ctx.r8+0x10!=ctx.rbp)return;
+    Vec4 position{};
+    if(!ReadFx(ctx.r8+0x180,position))return;
+    const auto& sample=activeEffect.sample;
+    std::lock_guard guard(dispatchLock);
+    auto& c=results[sample.flash][sample.shifted];
+    ++c.emitters;
+    if(PositionError(position,sample.native)<.0001f)++c.native;
+    else if(PositionError(position,sample.requested)<.0001f)++c.shifted;
+    else ++c.other;
+}
+// Observe the shared effect update inputs before per-component dispatch.
+SafetyHookMid particlePoseProbe,particleParamProbe;
+struct ParticleLink { uintptr_t object{},handle{}; DispatchSample shot{}; };
+ParticleLink particleLinks[128]{};
+unsigned nextParticle{};
+struct HandlerRecord {uintptr_t pose{},params{};unsigned count{};};
+HandlerRecord handlers[16]{};
+struct ParticleStats { unsigned linked{},pose{},combined{},parameters{},nearNative{},nearShift{},other{},missing{}; };
+ParticleStats particleStats[2][2]{};
+void TrackParticle(uintptr_t object,uintptr_t handle,const DispatchSample& shot){
+    std::lock_guard guard(dispatchLock);
+    for(auto& item:particleLinks)if(item.object==object)item={};
+    particleLinks[nextParticle++%128]={object,handle,shot};
+    ++particleStats[shot.flash][shot.shifted].linked;
+}
+void CheckParticle(safetyhook::Context& ctx,bool pose){
+    if(!Runtime::enabled)return;
+    const auto object=pose?ctx.rdx:ctx.rax;
+    if(!object)return;
+    const auto now=GetTickCount64();
+    DispatchSample shot{};
+    {
+        std::lock_guard guard(dispatchLock);
+        for(const auto& item:particleLinks){
+            if(item.object!=object || now-item.shot.time>500)continue;
+            uintptr_t handle{};
+            if(ReadFx(object,handle)&&handle==item.handle)shot=item.shot;
+            break;
+        }
+    }
+    if(!shot.asset)return;
+    // The bolt position can be far from its muzzle after one simulation
+    // tick. Translate the whole trajectory once, keeping travel unchanged.
+    if(pose && shot.shifted && (shot.parts&1)){
+        alignas(16) static thread_local Matrix4 moved{};
+        if(ReadFx(ctx.r8,moved)){
+            if(Runtime::desktopAuditOnly)moved.o=OffsetEffect(moved.o,shot.delta);
+            else if(shot.flash){
+                moved.o=shot.requested;
+                EffectGrip latest{};
+                {
+                    std::lock_guard lock(gripLock);
+                    latest=FlashPoseLocked();
+                }
+                if(shot.weapon && latest.weapon==shot.weapon && latest.at>=shot.time &&
+                   GetTickCount64()-latest.at<=80 && now-shot.time<=120 &&
+                   FollowFlash(latest.world,shot.gripToFlash,moved)){
+                    AdvanceFlash(latest,shot.gripToFlash,moved.o);
+                    ++flashFollow;
+                }
+                else ++flashFallback;
+            }
+            else moved=ComposeRigid(shot.motion,moved);
+            ctx.r8=reinterpret_cast<uintptr_t>(&moved);
+        }
+    }
+    Vec4 value{};
+    bool found=false,combined=false;
+    if(pose){
+        uintptr_t offset{};
+        combined=ReadFx(object+0x30,offset)&&offset;
+        found=ReadFx(ctx.r8+0x30,value);
+    }else{
+        // The copied parameter list contains up to eight keys and byte
+        // offsets into a packed payload. Ignore scalars such as bolt speed.
+        struct Params { uintptr_t keys[8]; unsigned char count,offsets[8],size; };
+        Params block{};
+        const auto list=ctx.r15;
+        float closest=1.f;
+        if(ReadFx(list,block)&&block.count<=8){
+            for(unsigned i=0;i<block.count;++i){
+                const unsigned start=block.offsets[i];
+                if(start+sizeof(Vec4)>block.size || start%16)continue;
+                Vec4 v{};
+                if(!ReadFx(list+0x50+start,v))continue;
+                const float a=PositionError(v,shot.native),b=PositionError(v,shot.requested);
+                const float d=a<b?a:b;
+                if(d<closest){closest=d;value=v;found=true;}
+            }
+        }
+    }
+    std::lock_guard guard(dispatchLock);
+    auto& stats=particleStats[shot.flash][shot.shifted];
+    if(pose)++stats.pose;else ++stats.parameters;
+    if(combined)++stats.combined;
+    if(!found)++stats.missing;
+    else if(PositionError(value,shot.native)<.0225f)++stats.nearNative;
+    else if(PositionError(value,shot.requested)<.0225f)++stats.nearShift;
+    else ++stats.other;
+}
+SafetyHookMid componentParams;
+std::atomic<unsigned> movedParams{};
+void OffsetParameters(safetyhook::Context& ctx){
+    if(!Runtime::enabled||!ctx.rcx||!ctx.rdx)return;
+    DispatchSample shot{};
+    const auto now=GetTickCount64();
+    {
+        std::lock_guard guard(dispatchLock);
+        for(const auto& item:particleLinks){
+            if(!item.object||!item.shot.shifted||!(item.shot.parts&2)||item.shot.flash||now-item.shot.time>500)continue;
+            const auto first=item.object+0x48;
+            if(ctx.rcx<first||ctx.rcx-first>=128*32||(ctx.rcx-first)%32)continue;
+            unsigned count{};uintptr_t handle{};
+            if(ReadFx(item.object,handle)&&handle==item.handle&&ReadFx(item.object+0x3c,count)&&
+               count<=128 && ctx.rcx-first<count*32){shot=item.shot;break;}
+        }
+    }
+    if(!shot.asset)return;
+    alignas(16) static thread_local unsigned char copy[0x150]{};
+    const auto read=[&](unsigned n){return ReadProcessMemory(GetCurrentProcess(),
+        reinterpret_cast<const void*>(ctx.rdx),copy,n,nullptr)!=0;};
+    if(!read(0x50)||copy[0x40]>8||!copy[0x49])return;
+    const unsigned size=copy[0x49];
+    if(!read(0x50+((size+15)&~15u))||copy[0x49]!=size||copy[0x40]>8)return;
+    bool changed=false;
+    for(unsigned i=0;i<copy[0x40];++i){
+        const unsigned start=copy[0x41+i];
+        if(start%16 || start+16>size)continue;
+        Vec4 v{};
+        memcpy(&v,copy+0x50+start,sizeof(v));
+        if(!(PositionError(v,shot.native)<.0225f))continue;
+        v=Runtime::desktopAuditOnly?OffsetEffect(v,shot.delta):EffectPoint(shot.motion,v);
+        memcpy(copy+0x50+start,&v,sizeof(v));
+        changed=true;
+    }
+    if(changed){ctx.rdx=reinterpret_cast<uintptr_t>(copy);++movedParams;}
+}
+void ParticlePose(safetyhook::Context& ctx){CheckParticle(ctx,true);}
+void ParticleParameters(safetyhook::Context& ctx){CheckParticle(ctx,false);}
+void ObserveCreated(safetyhook::Context& ctx){
+    if(!activeEffect.packet||activeEffect.packet!=ctx.rdi)return;
+    auto sample=activeEffect.sample;
+    activeEffect={};
+    if(!Runtime::enabled)return;
+    uintptr_t attachment{};
+    unsigned count{},pose{},parameters{};
+    if(ctx.r12 && ReadFx(ctx.r12+0x3c,count) && count<=128){
+        TrackParticle(ctx.r12,ctx.r14,sample);
+        ReadFx(ctx.r12+0x30,attachment);
+        const auto noop=GameAddress(0x14016d9c0);
+        for(unsigned i=0;i<count;++i){
+            uintptr_t table{},methods[2]{};
+            if(!ReadFx(ctx.r12+0x48+32*i,table)||!table||!ReadFx(table+0x28,methods))continue;
+            const auto base=GameAddress(0x140000000);
+            if(methods[0]-base<0x2c00000 && methods[1]-base<0x2c00000){
+                std::lock_guard guard(dispatchLock);
+                for(auto& h:handlers)if(!h.count||(h.pose==methods[0]-base&&h.params==methods[1]-base)){
+                    h.pose=methods[0]-base;h.params=methods[1]-base;++h.count;break;
+                }
+            }
+            if(methods[0] && methods[0]!=noop)++pose;
+            if(methods[1] && methods[1]!=noop)++parameters;
+        }
+    }else count=0;
+    std::lock_guard guard(dispatchLock);
+    auto& c=results[sample.flash][sample.shifted];
+    if(ctx.r12)++c.created;else ++c.empty;
+    if(attachment)++c.attached;
+    c.components+=count;c.poseUpdates+=pose;c.paramUpdates+=parameters;
+}
+void ObserveDispatch(safetyhook::Context& ctx){
+    const auto packetAddress=ctx.rdx;
+    activeEffect={};
+    if(!Runtime::enabled||!packetAddress)return;
+    struct Packet { unsigned char prefix[0x90]; Vec4 origin,secondary; unsigned char gap[0x30]; uintptr_t asset; };
+    static_assert(offsetof(Packet,asset)==0xe0);
+    Packet packet{};
+    if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(packetAddress),&packet,sizeof(packet),nullptr))return;
+    const auto now=GetTickCount64();
+    std::lock_guard guard(dispatchLock);
+    DispatchSample* best=nullptr;
+    float error=.000001f;
+    for(auto& sample:pending){
+        if(!sample.asset||sample.asset!=packet.asset||now-sample.time>500)continue;
+        const float a=PositionError(packet.origin,sample.native),b=PositionError(packet.origin,sample.requested);
+        const float d=sample.shifted?b:a;
+        if(d<error){error=d;best=&sample;}
+    }
+    if(!best)return;
+    auto& c=dispatchCounts[best->flash?0:1];
+    ++c.seen;
+    if(!best->shifted)++c.baseline;
+    else{
+        if(PositionError(packet.origin,best->requested)<.0001f)++c.shifted;
+        else if(PositionError(packet.origin,best->native)<.0001f)++c.original;
+        else ++c.other;
+        if(PositionError(packet.secondary,best->requested)<.0001f)++c.secondary;
+        if(PositionError(packet.secondary,packet.origin)>.0001f)++c.separate;
+    }
+    activeEffect={packetAddress,*best};
+    best->asset=0;
+}
+void ObserveVisualSpawn(safetyhook::Context& ctx) {
+    if(!Runtime::enabled)return;
+    EffectGrip grip{};
+    const bool desktop=Runtime::desktopAuditOnly;
+    if(!desktop){
+        if(!vrFxReady)return;
+        std::unique_lock lock(gripLock,std::try_to_lock);
+        if(!lock||!effectGrip.weapon||GetTickCount64()-effectGrip.at>80)return;
+        grip=FlashPoseLocked();
+    }
+    ++visualCalls;
+    auto copy=[](uintptr_t src,auto& dst) {
+        return src && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(src),&dst,sizeof(dst),nullptr);
+    };
+    VisualEvent event{};
+    uintptr_t name{};
+    if(!desktop && !auditOtherEffects.load()){
+        uintptr_t caller{};
+        if(!copy(ctx.rsp,caller)||(caller!=GameAddress(0x14187f556)&&caller!=GameAddress(0x1419c4339)))return;
+    }
+    if(!ctx.rdx || !ctx.r9 || !copy(ctx.rdx+0x18,name) || !copy(name,event.asset) ||
+       _strnicmp(event.asset,"FX/",3)!=0 || !copy(ctx.r9,event.pose))return;
+    event.asset[143]=0;
+    if(!copy(ctx.rsp,event.caller))return;
+    const auto base=GameAddress(0x140000000);
+    if(event.caller<base || event.caller-base>=0x2c00000)return;
+    event.caller-=base;
+    event.time=GetTickCount64();
+    event.cooling=CoolingAsset(event.asset);
+    // Compare the live local E-11 socket at spawn time,
+    // not the later sample taken when the logger drains its batch.
+    const bool flash=event.caller==0x187f556 && !strcmp(event.asset,"FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red");
+    const bool bolt=event.caller==0x19c4339 && !strcmp(event.asset,"FX/Weapons/BlasterBolts/FX_BlasterBolt_Rifle_Red");
+    if((flash||bolt) && ValidRigid(event.pose) && (!desktop || (GetAsyncKeyState(VK_LBUTTON)&0x8000))){
+        Matrix4 model{},socket{};
+        uintptr_t owner{},equipped{};
+        DWORD pid{};
+        GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+        if(pid==GetCurrentProcessId() && LocalWeaponPoses(model,socket,owner,equipped) && ValidRigid(socket)){
+            const auto local=ComposeRigid(InverseRigid(socket),event.pose);
+            const auto& o=local.o;
+            const float limit=flash?.015f:.065f;
+            event.eligible=local.z.y<-.97f && o.x*o.x+o.y*o.y+o.z*o.z<limit*limit;
+            if(event.eligible){
+                Matrix4 motion{};
+                Vec4 delta{};
+                auto target=event.pose.o;
+                Matrix4 gripToFlash{};
+                if(desktop){
+                    event.shifted=(GetAsyncKeyState(flash?VK_F5:VK_F6)&0x8000)!=0;
+                    if(event.shifted)delta={.45f*socket.x.x,.45f*socket.x.y,.45f*socket.x.z,0};
+                }else{
+                    WeaponPlacement placement{};
+                    if(grip.weapon!=equipped||!PlaceWeapon(grip.world,model,socket,placement))return;
+                    // Freeze this rigid mapping at firing time. Subsequent hand
+                    // movement must not steer a bolt already in flight.
+                    motion=ComposeRigid(placement.muzzle,InverseRigid(socket));
+                    if(!ValidRigid(motion)||PositionError(socket.o,placement.muzzle.o)>16.f)return;
+                    // Projectile already carries its final trajectory. The flash is
+                    // spawned separately from the original animation socket.
+                    event.shifted=flash && flashSelection.enabled() && aimReady && TrackShotEffect(previewMode.load(),true)
+                        && !((GetAsyncKeyState(VK_F5)|GetAsyncKeyState(VK_F6))&0x8000);
+                    if(flash && !event.shifted)++originalFlash;
+                }
+                if(event.shifted && (event.parts&1)){
+                    alignas(16) static thread_local Matrix4 spawn{};
+                    spawn=event.pose;
+                    if(desktop)spawn.o=OffsetEffect(spawn.o,delta);
+                    else spawn=ComposeRigid(motion,event.pose);
+                    if(!desktop && flash){
+                        spawn.o=EffectPoint(motion,socket.o);
+                        gripToFlash=ComposeRigid(InverseRigid(grip.world),spawn);
+                        AdvanceFlash(grip,gripToFlash,spawn.o);
+                        if(flashSelection.enabled())pendingFlash={ctx.rcx,ctx.rdx,event.time};
+                    }
+                    target=spawn.o;
+                    ctx.r9=reinterpret_cast<uintptr_t>(&spawn);
+                }
+                std::lock_guard guard(dispatchLock);
+                pending[pendingIndex++%64]={ctx.rdx,event.time,event.pose.o,target,flash,event.shifted,delta,motion,event.parts,grip.weapon,gripToFlash};
+            }
+        }
+    }
+    const uintptr_t values[]={ctx.rsi,ctx.rdi,ctx.rbx,ctx.r12,ctx.r13,ctx.r14,ctx.r15,ctx.r8};
+    std::copy_n(values,8,event.registers);
+    // Only swap buffer indices under this lock. No logging or game reads inside.
+    std::lock_guard guard(visualLock);
+    auto& dest=visualBuffers[writing];
+    if(dest.count>=(event.cooling?visualCapacity:visualCapacity-128)){++visualDropped;return;}
+    dest.events[dest.count++]=event;
+}
+}
+// Only the short visual is attached to the current per-eye weapon.
+bool BF2Service::FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target){
+    std::lock_guard lock(Runtime::mutex);
+    if(!HasCurrentHudProjection()||!ValidRigid(hudEye))return false;
+    std::lock_guard guard(gripLock);
+    if(!weapon||weapon!=lastShot.weapon||GetTickCount64()-lastShot.time>95)return false;
+    target=EffectPoint(hudEye,origin);
+    return true;
+}
+bool BF2Service::ShotVisible(uintptr_t weapon){
+    std::lock_guard guard(gripLock);
+    return weapon && weapon==lastShot.weapon && GetTickCount64()-lastShot.time<=55;
+}
+// Predict the upcoming eye using the last native camera. Never commit
+// this preview to camera history or to the projectile simulation.
+void BF2Service::PrepareFlashGrip(uintptr_t weapon,const Matrix4& grip){
+    if(!aimReady)return;
+    std::lock_guard lock(Runtime::mutex);
+    EffectGrip next{};
+    Matrix4 eye{};
+    if(weapon && hudCameraValid && ValidRigid(grip) &&
+       cameraAnchor.PreviewEye(viewMatrix,headCenterMatrix,eye,Runtime::worldUnitsPerMeter.load()))
+        next={weapon,ComposeRigid(eye,grip),GetTickCount64()};
+    std::lock_guard guard(gripLock);
+    // Count one sample per OpenXR pose pair, never the stereo baseline.
+    static EffectGrip current{},prior{};
+    static XrTime stamp{},priorStamp{};
+    const auto time=OpenXRService::xrFrameState.predictedDisplayTime;
+    if(!next.weapon||next.weapon!=current.weapon||time<stamp||next.at-current.at>80){
+        prior={};priorStamp=0;
+    }else if(time>stamp){
+        prior=current;priorStamp=stamp;
+    }
+    if(next.weapon && prior.weapon==next.weapon && time>priorStamp){
+        next.previous=prior.world;
+        next.dt=float(time-priorStamp)*1e-9f;
+    }
+    current=next;stamp=time;
+    flashGrip=next;
+}
+void BF2Service::PublishEffectGrip(uintptr_t weapon,const Matrix4& grip){
+    if(!aimReady)return;
+    std::lock_guard lock(Runtime::mutex);
+    EffectGrip next{};
+    if(weapon && HasCurrentHudProjection() && ValidRigid(grip) && ValidRigid(hudEye))
+        next={weapon,ComposeRigid(hudEye,grip),GetTickCount64()};
+    std::lock_guard guard(gripLock);
+    if(next.weapon && next.weapon==flashGrip.weapon){
+        next.previous=flashGrip.previous;next.dt=flashGrip.dt;
+    }
+    effectGrip=next;flashGrip={};
+}
+void BF2Service::StartEffectAudit() {
+    auto install=[](SafetyHookMid& target,uintptr_t address,auto callback,const auto& signature){
+        unsigned char bytes[20]{};
+        if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),bytes,sizeof(bytes),nullptr)
+           ||memcmp(bytes,signature,sizeof(bytes)))return;
+        auto result=safetyhook::MidHook::create(reinterpret_cast<void*>(address),callback);
+        if(result)target=std::move(*result);
+    };
+    // Aiming must remain available even when optional visual probes fail.
+    if(!Runtime::desktopAuditOnly){
+        constexpr unsigned char shotSig[]={0x8b,0x43,0x68,0x89,0x87,0xf4,0x01,0x00,0x00,0x8b,0x43,0x6c,0x89,0x87,0x08,0x03,0x00,0x00,0x44,0x0f};
+        install(rifleInit,GameAddress(0x141876dc4),AimRifle,shotSig);
+        Logging::Log(std::format("[AIM] Rifle init={} | hold F6 for native shots",rifleInit.enabled()));
+        aimReady=rifleInit.enabled();
+        constexpr unsigned char gate[]={0x48,0x85,0xd2,0x0f,0x84,0x82,0,0,0};
+        constexpr unsigned char body[]={0x48,0x8b,0x86,0x98,0x02,0,0,0x48,0x8b,0x48,0x08,0x48,0x8b,0x41,0x40,0x48,0x8b,0x88,0x80,0};
+        constexpr unsigned char skip[]={0x33,0xc0,0x48,0x89,0x44,0x24,0x48,0x48,0x85,0xc0,0x74,0x58};
+        auto matches=[](uintptr_t address,const auto& expected){
+            unsigned char actual[sizeof(expected)]{};
+            return ReadFx(address,actual)&&!memcmp(actual,expected,sizeof(actual));
+        };
+        if(matches(GameAddress(0x14187f51f),gate)&&matches(GameAddress(0x14187f5aa),skip))
+            install(comparisonHook,GameAddress(0x14187f528),CompareFlash,body);
+        Logging::Log(std::format("[FLASH_DRAW] paired capture={}",comparisonHook.enabled()));
+        // The store and two argument loads span 20 bytes without a relative
+        // instruction. Both short and long hook forms end before the call.
+        constexpr unsigned char attach[]={0x44,0x0f,0x29,0xad,0x40,0x02,0,0,
+            0x48,0x8d,0x54,0x24,0x50,0x48,0x8d,0x8d,0xb0,0x01,0,0,
+            0xe8,0xd2,0x20,0xee,0xff,0x4c,0x8d,0x85,0x70,0x01,0,0,0x48,0x8d,0x54,0x24,0x48};
+        const auto address=GameAddress(0x14187f565);
+        unsigned char bytes[sizeof(attach)]{};
+        if(!ReadFx(address,bytes)||memcmp(bytes,attach,sizeof(bytes))){
+            Logging::Log("[FLASH] Attachment signature unavailable or changed, retaining native placement");
+        }else{
+            auto result=safetyhook::MidHook::create(reinterpret_cast<void*>(address),FreeFlash);
+            if(result)flashSelection=std::move(*result);
+            else{
+                const auto& error=result.error();
+                Logging::Log(std::format("[FLASH] Attachment failed category={} detail={}",int(error.type),
+                    error.type==safetyhook::MidHook::Error::BAD_INLINE_HOOK ? int(error.inline_hook_error.type) : -1));
+            }
+        }
+        Logging::Log(std::format("[FLASH] native independent={} | F5 original placement",flashSelection.enabled()));
+    }
+    // Visual effect creation copies the spawn transform from argument four.
+    // F5/F6 select a visual offset only during local desktop fire.
+    const auto site=GameAddress(0x14091b120);
+    constexpr unsigned char expected[]={0x41,0x0f,0x10,0x01,0x48,0x8d,0x41,0x68,0x0f,0x11,0x01,0x45,0x33,0xc0,0x41,0x0f,0x10,0x49,0x10};
+    unsigned char actual[sizeof(expected)]{};
+    if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(site),actual,sizeof(actual),nullptr) ||
+       memcmp(actual,expected,sizeof(actual))){Logging::Log("[FX] Visual creation signature mismatch");return;}
+    auto hook=safetyhook::MidHook::create(reinterpret_cast<void*>(site),ObserveVisualSpawn);
+    if(!hook){Logging::Log("[FX] Visual observer unavailable");return;}
+    visualSpawnHook=std::move(*hook);
+    // Both queue consumers receive the packet as their second argument.
+    constexpr unsigned char dispatchSig0[]={0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8d,0xac,0x24,0x80,0xdd,0xff,0xff};
+    install(dispatchProbe[0],GameAddress(0x1409086c0),ObserveDispatch,dispatchSig0);
+    constexpr unsigned char dispatchSig1[]={0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8d,0xac,0x24,0x10,0xd9,0xff,0xff};
+    install(dispatchProbe[1],GameAddress(0x140907500),ObserveDispatch,dispatchSig1);
+    constexpr unsigned char emitterSig[]={0x48,0x89,0x54,0x24,0x10,0x53,0x48,0x83,0xec,0x30,0x48,0xc7,0x44,0x24,0x20,0xfe,0xff,0xff,0xff,0x48};
+    install(emitterProbe,GameAddress(0x140a59470),ObserveEmitter,emitterSig);
+    constexpr unsigned char createdSig[]={0x33,0xdb,0x48,0x8b,0x4f,0x10,0x48,0x2b,0x4f,0x8,0x49,0xbf,0xab,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0x2a};
+    install(createdProbe,GameAddress(0x140910517),ObserveCreated,createdSig);
+    constexpr unsigned char particlePoseSig[]={0x48,0x8b,0xc4,0x57,0x48,0x83,0xec,0x70,0x48,0xc7,0x40,0xa8,0xfe,0xff,0xff,0xff,0x48,0x89,0x58,0x8};
+    install(particlePoseProbe,GameAddress(0x140910ae0),ParticlePose,particlePoseSig);
+    constexpr unsigned char particleParamSig[]={0x48,0x8d,0x58,0x48,0x8b,0x78,0x3c,0xc1,0xe7,0x5,0x48,0x3,0xfb,0x48,0x3b,0xdf,0x74,0x1c,0xf,0x1f};
+    install(particleParamProbe,GameAddress(0x1409106c7),ParticleParameters,particleParamSig);
+    constexpr unsigned char componentSig[]={0x40,0x57,0x48,0x81,0xec,0xd0,0x2,0x0,0x0,0x48,0xc7,0x44,0x24,0x20,0xfe,0xff,0xff,0xff,0x48,0x89};
+    install(componentParams,GameAddress(0x140914b30),OffsetParameters,componentSig);
+    Logging::Log(std::format("[FX] Component parameters={}",componentParams.enabled()));
+    Logging::Log(std::format("[FX] Particle pose={} parameters={}",particlePoseProbe.enabled(),particleParamProbe.enabled()));
+    Logging::Log(std::format("[FX] Emitter={} result={}",emitterProbe.enabled(),createdProbe.enabled()));
+    Logging::Log(std::format("[FX] Dispatch observers={}/{}",dispatchProbe[0].enabled(),dispatchProbe[1].enabled()));
+    if(!Runtime::desktopAuditOnly){
+        vrFxReady=componentParams.enabled()&&particlePoseProbe.enabled()&&particleParamProbe.enabled()&&
+            createdProbe.enabled()&&dispatchProbe[0].enabled()&&dispatchProbe[1].enabled()&&visualSpawnHook.enabled();
+        Logging::Log(std::format("[FX] Tracked visual preview={}",vrFxReady.load()));
+        return;
+    }
+    Logging::Log("[FX] Desktop visibility test: hold F5 to shift flash, F6 to shift bolt");
+    Logging::Log(std::format("[FX] Desktop visual spawn observer={}",visualSpawnHook.enabled()));
+}
+void BF2Service::ReportEffects(const std::filesystem::path& folder) {
+    FlashTrace::Save(folder);
+    if(aimReady && !Runtime::desktopAuditOnly){
+        const auto replaced=replacedFlash.exchange(0),original=originalFlash.exchange(0);
+        const auto followed=flashFollow.exchange(0),fallback=flashFallback.exchange(0);
+        const auto early=earlyFlash.exchange(0);
+        if(replaced||original||followed||fallback)Logging::Log(std::format(
+            "[FLASH] detached={} original={} live_pose={} spawn_pose={} early_reads={} predicted={}",replaced,original,followed,fallback,early,advancedFlash.exchange(0)));
+        if(auto t=firstShotMs.exchange(0))
+            Logging::Log(std::format("[AIM] trigger_to_input_ms={} input_to_projectile_ms={}",dispatchMs.load(),t-1));
+        int mm{};char extra{};
+        std::ifstream bore(folder/L"BoreHeightMm.txt");
+        if((bore>>mm)&&mm>=-60&&mm<=60&&!(bore>>extra)&&boreMm.exchange(mm)!=mm)
+            Logging::Log(std::format("[AIM] vertical bore offset={} mm",mm));
+        if(auto calls=initCalls.exchange(0))
+            Logging::Log(std::format("[AIM] init={} nearby={} owned={} redirected={} baseline={}",
+                calls,nearbyShots.exchange(0),ownedShots.exchange(0),aimedShots.exchange(0),baselineShots.exchange(0)));
+        // Optional, bounded broad capture for a second emitter outside the
+        // two previously identified paths. Never redirect unrelated assets.
+        static ULONGLONG until{};
+        if(DeleteFileW((folder/L"NearbyEffects.flag").c_str()))until=GetTickCount64()+15000;
+        const bool audit=GetTickCount64()<until;
+        if(auditOtherEffects.exchange(audit)!=audit)
+            Logging::Log(std::format("[FX_MODE] Nearby capture={}",audit));
+        unsigned mode{};char trailing{};
+        std::ifstream input(folder/L"EffectPreview.txt");
+        if((input>>mode)&&mode<=3 && !(input>>trailing) && previewMode.exchange(mode)!=mode)
+            Logging::Log(std::format("[FX_MODE] mode={} bolt={} flash={}",mode,
+                TrackShotEffect(mode,false),TrackShotEffect(mode,true)));
+    }
+    if(!visualSpawnHook.enabled())return;
+    const auto moved=movedParams.exchange(0);
+    if(moved)Logging::Log(std::format("[FX_OFFSET] parameter_lists={}",moved));
+    HandlerRecord snapshot[16]{};
+    {
+        std::lock_guard guard(dispatchLock);
+        for(unsigned i=0;i<16;++i){snapshot[i]=handlers[i];handlers[i]={};}
+    }
+    for(auto h:snapshot)if(h.count)Logging::Log(std::format("[FX_HANDLER] pose={:x} params={:x} count={}",h.pose,h.params,h.count));
+    ParticleStats updates[2][2]{};
+    EffectResult batchResults[2][2]{};
+    {
+        std::lock_guard guard(dispatchLock);
+        for(int i=0;i<2;++i)for(int j=0;j<2;++j){
+            updates[i][j]=particleStats[i][j];particleStats[i][j]={};
+            batchResults[i][j]=results[i][j];results[i][j]={};
+        }
+    }
+    for(int i=0;i<2;++i)for(int j=0;j<2;++j){
+        const auto& u=updates[i][j];
+        if(u.linked||u.pose||u.parameters)Logging::Log(std::format(
+            "[FX_PARTICLE] {} offset={} linked={} poses={} combined={} parameters={} native={} shifted={} other={} missing={}",
+            i?"flash":"bolt",j,u.linked,u.pose,u.combined,u.parameters,u.nearNative,u.nearShift,u.other,u.missing));
+        const auto& c=batchResults[i][j];
+        if(c.created||c.empty||c.emitters)Logging::Log(std::format(
+            "[FX_RESULT] {} offset={} created={} empty={} attached={} emitters={} native={} shifted={} other={} components={} pose_handlers={} param_handlers={}",
+            i?"flash":"bolt",j,c.created,c.empty,c.attached,c.emitters,c.native,c.shifted,c.other,c.components,c.poseUpdates,c.paramUpdates));
+    }
+    DispatchCounts counts[2]{};
+    {
+        std::lock_guard guard(dispatchLock);
+        for(int i=0;i<2;++i){counts[i]=dispatchCounts[i];dispatchCounts[i]={};}
+    }
+    for(int i=0;i<2;++i){
+        const auto& c=counts[i];
+        if(c.seen)Logging::Log(std::format("[FX_QUEUE] {} matched={} baseline={} shifted={} original={} other={} secondary_shifted={} separate={}",
+            i?"bolt":"flash",c.seen,c.baseline,c.shifted,c.original,c.other,c.secondary,c.separate));
+    }
+    VisualBatch* ready{};
+    {
+        std::lock_guard guard(visualLock);
+        ready=&visualBuffers[writing];
+        writing^=1;
+        visualBuffers[writing].count=0;
+    }
+    const auto count=ready->count;
+    Matrix4 model{},muzzle{};
+    uintptr_t owner{},weapon{};
+    const bool valid=LocalWeaponPoses(model,muzzle,owner,weapon) && ValidRigid(muzzle);
+    unsigned nearby=0;
+    for(unsigned j=0;j<count;++j) {
+        const auto& e=ready->events[j];
+        if(e.projectile)Logging::Log(std::format("[FX_RAY] parts={} speed={:.2f} start_error={:.3f} native_dot={:.3f} tracked_dot={:.3f}",
+            e.parts,e.speed,e.startError,e.nativeDot,e.trackedDot));
+        const auto& o=e.pose.o;
+        const float x=o.x-muzzle.o.x,y=o.y-muzzle.o.y,z=o.z-muzzle.o.z;
+        const float distance=std::sqrt(x*x+y*y+z*z);
+        if(!e.cooling && (!valid || !(distance<3.f)))continue;
+        if(valid && distance<3.f)++nearby;
+        // Compare identities only. Never dereference saved register values or log addresses.
+        unsigned ownerMask{},weaponMask{};
+        for(unsigned i=0;valid && i<8;++i){
+            if(e.registers[i]==owner)ownerMask|=1u<<i;
+            if(e.registers[i]==weapon)weaponMask|=1u<<i;
+        }
+        const auto offset=valid?ComposeRigid(InverseRigid(muzzle),e.pose):Matrix4{};
+        Logging::Log(std::format("[FX_SPAWN] {} source={:x} distance={:.3f} age_ms={} eligible={} requested={} valid={} rigid={} owner={:x} weapon={:x} local={:.3f},{:.3f},{:.3f} forward={:.3f},{:.3f},{:.3f}",
+            static_cast<const char*>(e.asset),e.caller,distance,GetTickCount64()-e.time,e.eligible,e.shifted,valid,ValidRigid(e.pose),
+            ownerMask,weaponMask,offset.o.x,offset.o.y,offset.o.z,offset.z.x,offset.z.y,offset.z.z));
+    }
+    const auto calls=visualCalls.exchange(0);
+    if(calls && (Runtime::desktopAuditOnly||count))Logging::Log(std::format("[FX] created={} named={} nearby={} dropped={}",calls,count,nearby,visualDropped.exchange(0)));
+}
+#endif
 
 bool BF2Service::HudAim(Vec2& output) {
     std::lock_guard lock(Runtime::mutex);

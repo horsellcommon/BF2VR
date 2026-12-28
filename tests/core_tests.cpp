@@ -4,6 +4,7 @@
 #include <Types.h>
 #include <CameraAnchor.h>
 #include <AimProjection.h>
+#include <WeaponRay.h>
 #include <WorldScale.h>
 #include <limits>
 #include <cmath>
@@ -182,10 +183,12 @@ int main() {
         require(!anchor.Apply(invalidCamera,eyeNow,centerNow,followed), "invalid camera position rejected");
         BF2VR::CameraAnchor scaledAnchor; Matrix4 scaled{};
         require(scaledAnchor.Apply(base,BF2VR::ComposeRigid(center,eyeOffset),center,scaled), "scale reference setup");
+        Matrix4 previewEye{};
+        require(scaledAnchor.PreviewEye(eyeNow,center,previewEye,1.05f),"preview upcoming flash eye");
         auto localExpected=BF2VR::ComposeRigid(relativeTurn,eyeOffset);
         localExpected.o.x*=1.05f;localExpected.o.y*=1.05f;localExpected.o.z*=1.05f;
         require(scaledAnchor.Apply(scaled,eyeNow,center,scaled,1.05f) &&
-                BF2VR::SameRigid(scaled,BF2VR::ComposeRigid(base,localExpected)),
+                BF2VR::SameRigid(previewEye,scaled) && BF2VR::SameRigid(scaled,BF2VR::ComposeRigid(base,localExpected)),
                 "world scale affects relative room motion and eye baseline, preserving native camera");
         require(scaledAnchor.Apply(scaled,eyeNow,center,scaled,1.f) && BF2VR::SameRigid(scaled,expected),
                 "live scale reset restores original pose without accumulating offsets");
@@ -195,6 +198,97 @@ int main() {
 
         XrView aimIdentity{XR_TYPE_VIEW};aimIdentity.pose.orientation.w=1;
         auto aimCamera=fromOpenXR(aimIdentity);auto aimEye=aimCamera;Vec2 aimNdc{};
+        {
+            const auto moved=BF2VR::OffsetEffect({2,3,4,7},{.5f,-.25f,1,10});
+            require(moved.x==2.5f && moved.y==2.75f && moved.z==5 && moved.w==7,"effect preserves payload");
+            for(unsigned mode=0;mode<=4;++mode){
+                require(BF2VR::TrackShotEffect(mode,false)==(mode==1||mode==3),"bolt preview selection");
+                require(BF2VR::TrackShotEffect(mode,true)==(mode==2||mode==3),"flash preview selection");
+            }
+            require(BF2VR::BoltPreviewParts(false,false)==3 && BF2VR::BoltPreviewParts(true,false)==1 &&
+                    BF2VR::BoltPreviewParts(false,true)==2 && BF2VR::BoltPreviewParts(true,true)==0,
+                    "independent visual paths");
+            BF2VR::WeaponRay rifle{},heavy{},other{};
+            auto tip=aimCamera;tip.o={0,.049f,.301f,1};
+            float trail[4]{};
+            BF2VR::WeaponRay moving{{0,0,-.5f,1},{0,0,-1,0}};
+            require(BF2VR::NearTrail(moving,1,trail)&&trail[0]==0,"starting muzzle");
+            moving.origin.x=.25f;
+            require(BF2VR::NearTrail(moving,1,trail)&&trail[0]==.5f&&trail[2]<.25f,"trail follows current eye muzzle");
+            moving.origin.z=.1f;
+            require(!BF2VR::NearTrail(moving,1,trail),"no trail behind eye");
+            auto longTip=tip;longTip.o={0,.05836f,.87877f,1};
+            require(BF2VR::MakeWeaponRay(aimCamera,aimCamera,tip,rifle) &&
+                std::abs(rifle.origin.z+.331f)<1e-5f && std::abs(rifle.origin.y-.084f)<1e-5f,"E-11 bore offset");
+            require(BF2VR::MakeWeaponRay(aimCamera,aimCamera,longTip,heavy) && heavy.origin.z<rifle.origin.z-.5f,
+                    "long barrel extends past E-11");
+            require(!BF2VR::MakeWeaponRay(aimCamera,aimCamera,aimCamera,other) &&
+                    !BF2VR::MakeWeaponRay(Matrix4{},aimCamera,tip,other),"unknown muzzle and invalid pose");
+            auto side=aimCamera;side.x={0,0,1,0};side.z={-1,0,0,0};
+            require(BF2VR::MakeWeaponRay(side,side,BF2VR::ComposeRigid(side,tip),other) && other.direction.x==1 &&
+                    std::abs(other.origin.x-.331f)<1e-5f,"yaw rotates muzzle and aim together");
+            BF2VR::WeaponPlacement placement{};
+            auto target=side;target.o={3,4,5,1};
+            Vec4 redirected{};
+            require(BF2VR::RedirectRifle(tip,target,{3,4,700,7},redirected) &&
+                std::abs(redirected.x+700)<.001f && redirected.y==4 && redirected.z==3 &&
+                redirected.w==7,"shot preserves spread and speed independent of translation");
+            require(!BF2VR::RedirectRifle(tip,target,{0,0,-700,0},redirected) &&
+                !BF2VR::RedirectRifle(tip,target,{0,0,50,0},redirected) &&
+                !BF2VR::RedirectRifle(tip,Matrix4{},{0,0,700,0},redirected),"reject unrelated shots");
+            const auto fx=BF2VR::ComposeRigid(target,BF2VR::InverseRigid(tip));
+            auto origin=BF2VR::EffectPoint(fx,tip.o);
+            auto distant=tip.o;distant.z+=10;distant.w=7;
+            auto endPoint=BF2VR::EffectPoint(fx,distant);
+            require(std::abs(origin.x-3)<.001f && std::abs(origin.y-4)<.001f &&
+                std::abs(origin.z-5)<.001f && std::abs(endPoint.x+7)<.001f &&
+                std::abs(endPoint.z-5)<.001f && endPoint.w==7,"tracked bolt rotates about muzzle");
+            auto rolled=aimCamera;rolled.x={0,1,0,0};rolled.y={-1,0,0,0};
+            auto emitter=tip;emitter.o.w=7;
+            auto hand=side;hand.o={1,2,3,1};
+            require(BF2VR::FollowFlash(hand,tip,emitter)&&std::abs(emitter.o.x-.699f)<.0001f &&
+                std::abs(emitter.o.y-2.049f)<.0001f && emitter.z.x==-1 && emitter.o.w==7,"moving flash follows grip");
+            require(BF2VR::FollowFlash(hand,tip,emitter)&&std::abs(emitter.o.x-.699f)<.0001f &&
+                !BF2VR::FollowFlash(Matrix4{},tip,emitter),"flash remains stable and rejects invalid pose");
+            auto previousHand=hand;previousHand.o.x-=.02f;
+            auto led=emitter.o;
+            require(BF2VR::LeadFlash(previousHand,tip,.016f,.016f,led)&&
+                std::abs(led.x-emitter.o.x-.02f)<.00001f && led.w==7,"flash advances independently of shot");
+            require(!BF2VR::LeadFlash(hand,tip,.016f,.016f,emitter.o)&&
+                !BF2VR::LeadFlash(previousHand,tip,0,.016f,emitter.o)&&
+                !BF2VR::LeadFlash(aimCamera,tip,.016f,.016f,emitter.o),"reject stationary, repeated and discontinuous poses");
+            auto adjusted=rolled;
+            BF2VR::AdjustBore(adjusted,-10);
+            require(std::abs(adjusted.o.x-rolled.o.x-.01f)<.00001f && adjusted.o.y==rolled.o.y &&
+                adjusted.o.z==rolled.o.z && adjusted.z.z==rolled.z.z,"height follows barrel roll without changing angle");
+            auto vent=aimCamera;vent.o={.02f,.03f,.10f,1};
+            require(BF2VR::PlaceWeapon(rolled,side,BF2VR::ComposeRigid(side,longTip),placement),"rolled heavy");
+            const auto socket=placement.Attach(side,BF2VR::ComposeRigid(side,vent));
+            require(std::abs(socket.o.x+.065f)<1e-5f && std::abs(socket.o.y+.02f)<1e-5f &&
+                    std::abs(socket.o.z+.13f)<1e-5f && socket.y.x==-1,"vent follows roll at its own socket");
+            require(BF2VR::SameRigid(placement.muzzle,placement.Attach(side,BF2VR::ComposeRigid(side,longTip))),
+                    "muzzle attachment agrees with barrel");
+            auto eyeL=aimCamera,eyeR=aimCamera;eyeL.o.x=-.032f;eyeR.o.x=.032f;
+            BF2VR::WeaponPlacement l{},r{};
+            require(BF2VR::PlaceWeapon(BF2VR::ComposeRigid(BF2VR::InverseRigid(eyeL),rolled),aimCamera,tip,l) &&
+                    BF2VR::PlaceWeapon(BF2VR::ComposeRigid(BF2VR::InverseRigid(eyeR),rolled),aimCamera,tip,r) &&
+                    BF2VR::SameRigid(BF2VR::ComposeRigid(eyeL,l.muzzle),BF2VR::ComposeRigid(eyeR,r.muzzle)),
+                    "both eyes recover one world muzzle");
+            Matrix4 manual{},cooling{},disruption{},offsetVent{};
+            require(l.EffectPose(12,eyeL,aimCamera,manual) && r.EffectPose(12,eyeR,aimCamera,cooling) &&
+                    BF2VR::SameRigid(manual,cooling) && BF2VR::SameRigid(manual,BF2VR::ComposeRigid(eyeL,l.muzzle)),
+                    "cooling effects use one world muzzle across eyes");
+            require(l.EffectPose(6,eyeL,aimCamera,disruption) && BF2VR::SameRigid(disruption,BF2VR::ComposeRigid(eyeL,l.model)) &&
+                    !BF2VR::SameRigid(disruption,manual),"weapon body effect stays off muzzle");
+            require(l.EffectPose(12,eyeL,vent,offsetVent) && BF2VR::SameRigid(offsetVent,BF2VR::ComposeRigid(manual,vent)) &&
+                    !l.EffectPose(13,eyeL,vent,manual) && !l.EffectPose(12,Matrix4{},vent,manual) &&
+                    BF2VR::SameRigid(manual,cooling),"preserve dynamic offset and reject unsupported sockets");
+            Vec2 left{},right{};rifle.origin.x=.032f;
+            require(BF2VR::PreviewAim(rifle,1,left),"left barrel preview");
+            rifle.origin.x=-.032f;
+            require(BF2VR::PreviewAim(rifle,1,right) && left.x>0 && right.x==-left.x &&
+                    right.y==left.y,"stereo barrel preview");
+        }
         auto aimProjection=fromFOV(-.785398163f,.785398163f,.785398163f,-.785398163f);
         require(BF2VR::CharacterAimNdc(aimCamera,aimEye,aimProjection,aimNdc) && std::abs(aimNdc.x)<1e-5f && std::abs(aimNdc.y)<1e-5f,"neutral headset keeps native character aim centered");
         XrView headTurn{XR_TYPE_VIEW};headTurn.pose.orientation={0,std::sin(.175f),0,std::cos(.175f)};aimEye=fromOpenXR(headTurn);

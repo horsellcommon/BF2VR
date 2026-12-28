@@ -22,12 +22,19 @@ namespace BF2VR {
 class BF2Service {
  public:
     static int Initialize();
+    static bool WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped);
     static bool HudAim(Vec2& output);
     static bool HudReprojection(float* rows);
     static int Uninitialize();
     static void RestoreVisualSettings();
     static void RefreshMainView();
 #ifdef BF2VR_DIAGNOSTICS
+    static void StartEffectAudit();
+    static bool FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target);
+    static bool ShotVisible(uintptr_t weapon);
+    static void PrepareFlashGrip(uintptr_t weapon,const Matrix4& grip);
+    static void PublishEffectGrip(uintptr_t weapon,const Matrix4& grip);
+    static void ReportEffects(const std::filesystem::path& folder);
     static void StartPoseTrace();
     static void SavePoseTrace(const std::filesystem::path& path);
 #endif

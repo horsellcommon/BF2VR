@@ -5,6 +5,7 @@
 #include <CameraAnchor.h>
 #include <QuestPointer.h>
 #include <QuestGamepad.h>
+#include <WeaponRay.h>
 #include <MenuCoordinates.h>
 #include <Runtime.h>
 #include <Logging.h>
@@ -101,6 +102,12 @@ void UpdateQuestGameplay(bool active) {
     middleAbility.Update(active,action==3);
     const auto& left=ActionsService::triggerValue[0];
     const auto& right=ActionsService::triggerValue[1];
+#ifdef BF2VR_DIAGNOSTICS
+    static bool pressed=false;
+    const bool down=active && right.isActive && right.currentState>(pressed?.35f:.55f);
+    if(down&&!pressed){triggerDown=GetTickCount64();fireSent=0;}
+    pressed=down;
+#endif
     const auto input=triggers.Update(active && (left.isActive || right.isActive),
         left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f,GetTickCount64());
     reloadKey.Update(active && left.isActive && right.isActive,input.reload);
@@ -109,7 +116,16 @@ void UpdateQuestGameplay(bool active) {
     if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
         INPUT event{};event.type=INPUT_MOUSE;
         event.mi.dwFlags=fire?MOUSEEVENTF_LEFTDOWN:MOUSEEVENTF_LEFTUP;
-        if(SendInput(1,&event,sizeof(event))==1)firing=fire;
+        if(SendInput(1,&event,sizeof(event))==1){
+            firing=fire;
+#ifdef BF2VR_DIAGNOSTICS
+            if(fire && triggerDown.load()){
+                const auto now=GetTickCount64();
+                dispatchMs=now-triggerDown.load();
+                fireSent=now;
+            }
+#endif
+        }
     }
 }
 void SetQuestAim(bool aim) {

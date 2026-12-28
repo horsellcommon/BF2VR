@@ -24,6 +24,9 @@ class FrameBlitter {
     Ptr<ID3D11Texture2D> copy;
     Ptr<ID3D11ShaderResourceView> source;
     Ptr<ID3D11Buffer> pixelConstants;
+    Ptr<ID3D11Buffer> shotData;
+    Ptr<ID3D11PixelShader> shotPixel;
+    Ptr<ID3D11BlendState> shotBlend;
     StaleFrameGuard guard;
     UINT constantBytes=0;
 #ifdef BF2VR_DIAGNOSTICS
@@ -50,6 +53,23 @@ Vertex VS(uint id : SV_VertexID) {
     v.position = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1); return v;
 }
 Texture2D image : register(t0); SamplerState linearClamp : register(s0);
+cbuffer Shot : register(b0) { float4 ends; float4 dims; };
+float4 ShotPS(Vertex v) : SV_Target {
+    float2 p=(v.uv*float2(2,-2)+float2(-1,1)-ends.xy)*dims.xy;
+    float2 d=(ends.zw-ends.xy)*dims.xy;
+    float dist=length(p-d*saturate(dot(p,d)/max(dot(d,d),.001)));
+    float core=1-smoothstep(.65,1.65,dist);
+    float halo=1-smoothstep(0,5,dist);
+    float radius=length(p);
+    // Compact white ignition, orange plume along the bore and diffuse spill.
+    float2 axis=d*rsqrt(max(dot(d,d),.001));
+    float along=clamp(dot(p,axis),0,min(29.0,length(d)));
+    float plume=1-smoothstep(0,14-.32*along,length(p-axis*along));
+    float hot=1-smoothstep(3,13,radius);
+    float bloom=1-smoothstep(0,51,radius);
+    float3 ignition=float3(1,.9,.72)*hot+float3(1,.43,.075)*plume+float3(.88,.205,.035)*bloom;
+    return float4(float3(1,.32,.18)*core+float3(.7,.02,0)*halo+ignition*dims.z,0);
+}
 float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 )";
         Ptr<ID3DBlob> code, error;
@@ -61,6 +81,20 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         if (FAILED(hr)) return hr;
         hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel); if (FAILED(hr)) return hr;
         identityPixel=pixel;
+#ifdef BF2VR_DIAGNOSTICS
+        code.Reset();error.Reset();
+        hr=D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"ShotPS","ps_5_0",0,0,&code,&error);
+        if(FAILED(hr))return hr;
+        hr=device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shotPixel);
+        if(FAILED(hr))return hr;
+        D3D11_BUFFER_DESC cb{};cb.ByteWidth=32;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        hr=device->CreateBuffer(&cb,nullptr,&shotData);if(FAILED(hr))return hr;
+        D3D11_BLEND_DESC bd{};auto& rt=bd.RenderTarget[0];
+        rt.BlendEnable=TRUE;rt.SrcBlend=rt.DestBlend=rt.DestBlendAlpha=D3D11_BLEND_ONE;
+        rt.SrcBlendAlpha=D3D11_BLEND_ZERO;rt.BlendOp=rt.BlendOpAlpha=D3D11_BLEND_OP_ADD;
+        rt.RenderTargetWriteMask=7;
+        hr=device->CreateBlendState(&bd,&shotBlend);if(FAILED(hr))return hr;
+#endif
         D3D11_SAMPLER_DESC desc{};
         desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -88,7 +122,7 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         hr=device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&next);
         if(SUCCEEDED(hr))pixel=next;return hr;
     }
-    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1) {
+    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,float aimX=8.f,float aimY=8.f,const float* shot=nullptr,float flash=1.f) {
         if (!context || !output) return E_INVALIDARG;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
@@ -150,6 +184,29 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         srv = nullptr; context->PSSetShaderResources(0, 1, &srv);
         context->OMSetRenderTargets(0, nullptr, nullptr);
         if(guarded)guard.Finish(context.Get(),output);
+        if(shot && shotPixel){
+            const float data[]={shot[0],shot[1],shot[2],shot[3],540.f*viewport.Width/viewport.Height,540.f,flash,0};
+            context->UpdateSubresource(shotData.Get(),0,nullptr,data,0,0);
+            context->OMSetRenderTargets(1,&output,nullptr);
+            context->OMSetBlendState(shotBlend.Get(),nullptr,0xffffffff);
+            context->PSSetShader(shotPixel.Get(),nullptr,0);
+            ID3D11Buffer* cb=shotData.Get();context->PSSetConstantBuffers(0,1,&cb);
+            context->Draw(3,0);
+            context->OMSetRenderTargets(0,nullptr,nullptr);
+        }
+        // Draw after history capture so repeated frames never retain old aim marks.
+        if(std::abs(aimX)<1.f && std::abs(aimY)<1.f) {
+            const LONG x=LONG(viewport.TopLeftX+(.5f+.5f*aimX)*viewport.Width);
+            const LONG y=LONG((.5f-.5f*aimY)*viewport.Height);
+            const LONG r=LONG(outputHeight/220)+2;
+            const LONG t=LONG(outputHeight/1500)+1;
+            const float black[]={0,0,0,1},green[]={0,1,0,1};
+            for(int border=1;border>=0;--border) {
+                const LONG a=r+border,b=t+border;
+                D3D11_RECT bars[]={{x-a,y-b,x+a,y+b},{x-b,y-a,x+b,y+a}};
+                context->ClearView(output,border?black:green,bars,2);
+            }
+        }
         context->SwapDeviceContextState(previous.Get(), nullptr);
 #ifdef BF2VR_DIAGNOSTICS
         gpuTimer.End(context.Get(), gpuSlot);

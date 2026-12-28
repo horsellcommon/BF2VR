@@ -49,6 +49,7 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 - Objective and player markers may briefly drift during gameplay.
 - VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen.
 - Title will sometimes crash when switching maps.
+- Firing latency is an issue, fixing once 6DOF is ready.
 
 ## Troubleshooting and removal
 
