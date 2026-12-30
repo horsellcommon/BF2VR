@@ -73,6 +73,10 @@ int main() {
 #ifdef BF2VR_DIAGNOSTICS
         {
             namespace FT=BF2VR::FlashTrace;
+            FT::MotionGate gate;
+            require(!gate.moving(1,100,0,0,0) && !gate.moving(1,190,.01f,0,0) &&
+                    gate.moving(1,280,.15f,0,0) && !gate.moving(1,900,.3f,0,0) &&
+                    !gate.moving(2,980,.5f,0,0),"moving burst capture gate");
             const UINT values[]={6,28,0,3,6,42,12,4};
             D3D11_BUFFER_DESC desc{};desc.ByteWidth=sizeof(values);desc.MiscFlags=D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
             D3D11_SUBRESOURCE_DATA data{};data.pSysMem=values;
@@ -92,6 +96,14 @@ int main() {
             FT::CaptureVertices(context.Get(),buf.Get(),row);
             require(FT::num==1 && FT::ReadVertices(context.Get(),0) && FT::bytes[0][0]==42 &&
                 FT::bytes[0][160*64-4]==73,"flash vertex offset and bounds");
+            row.stride=96;row.offset=256;row.count=156;
+            FT::num=0;
+            FT::CaptureVertices(context.Get(),buf.Get(),row);
+            row.count=162;
+            FT::CaptureVertices(context.Get(),buf.Get(),row);
+            require(FT::num==1 && FT::ReadVertices(context.Get(),0) && FT::bytes[0][0]==42,
+                    "96-byte particle stream independent offset and bounds");
+            row.stride=64;
             BF2VR::FlashAnchor anchor;
             require(anchor.Initialize(device.Get(),context.Get()),"flash shader");
             // Replay both aligned and independently based particle buffers.
@@ -101,6 +113,11 @@ int main() {
                     auto* v=fixture+64+i*16;
                     v[0]=0;v[12]=i<80?0x5d6469f8:i<120?0x65dc71ea:i<132?0x622d6df8:i<136?0x51085c38:0x71df7e21;
                     v[15]=0x38003c00;
+                    {
+                        bool center=i>=132 && i<136;
+                        if(start==480)v[12]=0x12345678;v[13]=center?0x38000000:0x3c000000;
+                        v[15]=center?0x38003c00:0x3c00;
+                    }
                 }
                 context->UpdateSubresource(buf.Get(),0,nullptr,fixture,0,0);
                 auto* source=buf.Get();UINT stride=64,offset=256;
@@ -109,7 +126,8 @@ int main() {
                     ComPtr<ID3D11Buffer> moved;UINT s{},o{};
                     context->IAGetVertexBuffers(0,1,&moved,&s,&o);
                     FT::num=0;row.start=start;row.offset=0;row.count=n/4*6;
-                    FT::CaptureVertices(context.Get(),moved.Get(),row);
+                    FT::Corrected(context.Get(),row.count);
+                    require(FT::num==1 && FT::draws[0].texture==~uintptr_t{},"corrected draw capture");
                     require(o==0 && FT::num==1 && FT::ReadVertices(context.Get(),0) &&
                         FT::bytes[0][3]==0x3e && FT::bytes[0][(n-1)*64+3]==0x3e,"flash translation");
                 };
@@ -117,6 +135,185 @@ int main() {
                 ComPtr<ID3D11Buffer> restored;
                 context->IAGetVertexBuffers(0,1,&restored,&stride,&offset);
                 require(restored.Get()==source && offset==256,"flash restore");
+            }
+            require(!BF2VR::FlashAnchor::Matches(60),"ignore distant impact");
+            for(unsigned count:{60u,66u,72u,84u,90u})
+                require(BF2VR::FlashAnchor::Matches(count,true) && !BF2VR::FlashAnchor::Matches(count),"cluster spark sizes");
+            unsigned heavy[212*16]{};
+            for(unsigned i=0;i<212;i++){
+                heavy[i*16+12]=i<152?0x495a5780:0x38e538e5;
+                heavy[i*16+13]=0x3c000000;heavy[i*16+15]=i<152?0x3c00:0x3a723c00;
+                if(i>=196)heavy[i*16]=0x40000000;
+            }
+            ComPtr<ID3D11Buffer> heavyBuffer;
+            desc.ByteWidth=sizeof(heavy);data.pSysMem=heavy;
+            require(SUCCEEDED(device->CreateBuffer(&desc,&data,&heavyBuffer)),"heavy fixture");
+            auto* hv=heavyBuffer.Get();UINT hs=64,ho=0;
+            context->IASetVertexBuffers(0,1,&hv,&hs,&ho);
+            for(unsigned count:{264u,282u,294u,318u}){
+                auto checkHeavy=[&]{
+                    ComPtr<ID3D11Buffer> moved;UINT s{},o{};
+                    context->IAGetVertexBuffers(0,1,&moved,&s,&o);
+                    FT::num=0;row.start=0;row.offset=0;row.count=count;
+                    FT::CaptureVertices(context.Get(),moved.Get(),row);
+                    require(FT::num==1 && FT::ReadVertices(context.Get(),0) &&
+                        FT::bytes[0][151*64+3]==0x3e && (count!=318 || FT::bytes[0][211*64+3]==0x40),"heavy core and separate smoke");
+                };
+                require(anchor.Run(count,0,.25f,0,0,checkHeavy),"heavy draw");
+            }
+            for(unsigned profile:{30393u,25308u}){
+                const bool green=profile==25308;
+                const unsigned core=green?152:132;
+                for(unsigned n:{core+4,core+12,core+32}){
+                    for(unsigned i=0;i<n;i++){
+                        auto* v=heavy+16*i;
+                        v[0]=v[1]=0;
+                        v[12]=i<core?(green?0x6e00654a:0x5d6469f8):
+                            i<core+4?(green?0x5c3e54f4:0x51085c38):0x25722572;
+                        v[13]=i<core?0x3c000000:0x38000000;
+                        v[15]=i<core?0x3c00:0x38003c00;
+                        if(i>=core+4)v[1]=0x3f000000;
+                    }
+                    context->UpdateSubresource(heavyBuffer.Get(),0,nullptr,heavy,0,0);
+                    auto checkSniper=[&]{
+                        ComPtr<ID3D11Buffer> moved;UINT stride{},offset{};
+                        context->IAGetVertexBuffers(0,1,&moved,&stride,&offset);
+                        row.start=0;row.offset=0;row.count=n/4*6;FT::num=0;
+                        FT::CaptureVertices(context.Get(),moved.Get(),row);
+                        require(FT::num==1 && FT::ReadVertices(context.Get(),0),"specialist readback");
+                        for(unsigned j=0;j<n;++j)
+                            require(FT::bytes[0][64*j+3]==(j<core+4?0x3e:0),"separate specialist flash from shared effects");
+                    };
+                    require(anchor.Run(n/4*6,0,.25f,0,0,checkSniper),"specialist draw");
+                }
+            }
+            // A displaced plume must stay attached by its base, even when
+            // no particles remain within 5 cm of the original spawn.
+            for(unsigned j=0;j<84;j++){
+                auto* v=heavy+j*16;
+                v[0]=j<40?0x3e000000:j<80?0x3e800000:0x3ec00000;
+                v[1]=v[2]=0;v[13]=j<80?0x3c000000:0x38000000;
+                v[15]=j<80?0x3c00:0x38003c00;
+            }
+            context->UpdateSubresource(heavyBuffer.Get(),0,nullptr,heavy,0,0);
+            auto checkJet=[&]{
+                FT::num=0;FT::Corrected(context.Get(),126);
+                require(FT::num==1 && FT::ReadVertices(context.Get(),0),"jet readback");
+                float base{},tip{};
+                memcpy(&base,FT::bytes[0],4);memcpy(&tip,FT::bytes[0]+80*64,4);
+                require(base==.25f && tip==.5f,"moving jet anchored at base");
+            };
+            require(anchor.Run(126,0,.25f,0,0,checkJet),"moving jet draw");
+            float endpoint[]={.45f,0,0},spawn[]={0,0,0};
+            for(unsigned j=0;j<4;j++){
+                auto* v=heavy+16*j;
+                v[0]=0x3e000000;v[12]=v[13]=0x3c003c00;
+            }
+            context->UpdateSubresource(heavyBuffer.Get(),0,nullptr,heavy,0,0);
+            spawn[0]=-.30f; // ring is 42.5 cm from spawn on the last visible frame
+            for(bool special:{false,true}){
+                auto checkSprite=[&]{
+                    FT::num=0;FT::Corrected(context.Get(),6);
+                    require(FT::num==1 && FT::ReadVertices(context.Get(),0),"sprite readback");
+                    float x{};memcpy(&x,FT::bytes[0],4);
+                    require(std::abs(x-(special?.45f:.125f))<.0001f,"cluster sprite isolation");
+                };
+                require(anchor.Run(6,0,.25f,0,0,checkSprite,nullptr,spawn,special?endpoint:nullptr),"sprite draw");
+            }
+            // Exercise both companion layers with the luminous core intact.
+            for(unsigned mode:{1u,2u,3u}){
+                unsigned plume[88*16]{};
+                for(unsigned j=0;j<88;j++){
+                    auto* v=plume+j*16;
+                    v[13]=j<80?0x3c000000:0x38000000;
+                    v[15]=j<80?0x3c00:j<84?0x3a723c00:0x38003c00;
+                    if(j>=80)v[1]=j<84?0x3d000000:0x3d800000;
+                    if(j>=84)v[2]=(j%2)?0xbc800000:0x3c800000;
+                }
+                D3D11_BOX range{0,0,0,sizeof(plume),1,1};
+                context->UpdateSubresource(heavyBuffer.Get(),0,&range,plume,0,0);
+                float zero[3]{};
+                auto checkLayer=[&]{
+                    FT::num=0;FT::Corrected(context.Get(),132);
+                    require(FT::num==1 && FT::ReadVertices(context.Get(),0),"companion readback");
+                    for(unsigned j:{0u,80u,84u}){
+                        float y{};memcpy(&y,FT::bytes[0]+64*j+4,4);
+                        if(j==84){
+                            float z{};memcpy(&z,FT::bytes[0]+64*j+8,4);
+                            require(z==(mode>=2?0.f:.015625f),"centre sprite width");
+                        }
+                        bool hidden=(mode==1 && j==80)||(mode==2 && j==84)||(mode==3 && j>=80);
+                        require(y==(hidden?0.f:j==0?-.0625f:j==80?-.03125f:0.f),"isolate cluster companion");
+                    }
+                };
+                require(anchor.Run(132,0,.25f,0,0,checkLayer,nullptr,zero,endpoint,false,endpoint,mode),"cluster companion draw");
+            }
+            auto hiddenRing=[&]{
+                FT::num=0;FT::Corrected(context.Get(),6);
+                require(FT::num==1 && FT::ReadVertices(context.Get(),0),"hidden ring readback");
+                for(unsigned j=1;j<4;j++)require(!memcmp(FT::bytes[0],FT::bytes[0]+64*j,12),"ring collapsed");
+            };
+            heavy[0]=0x3e800000;
+            context->UpdateSubresource(heavyBuffer.Get(),0,nullptr,heavy,0,0);
+            require(anchor.Run(6,0,.25f,0,0,hiddenRing,nullptr,spawn,endpoint,true),"ring probe");
+            for(unsigned j=0;j<4;j++){
+                memcpy(heavy+16*(4+j),heavy+16*j,64);
+                heavy[16*j]=0x40000000;
+            }
+            context->UpdateSubresource(heavyBuffer.Get(),0,nullptr,heavy,0,0);
+            auto mixedRings=[&]{
+                FT::num=0;FT::Corrected(context.Get(),12);
+                require(FT::num==1 && FT::ReadVertices(context.Get(),0),"mixed ring readback");
+                require(!memcmp(FT::bytes[0],heavy,256),"distant ring preserved");
+                for(unsigned j=5;j<8;j++)require(!memcmp(FT::bytes[0]+256,FT::bytes[0]+64*j,12),"second local ring collapsed");
+            };
+            require(anchor.Run(12,0,.25f,0,0,mixedRings,nullptr,spawn,endpoint,true),"batched ring probe");
+            // Replay the five-quad tail without any luminous core.
+            for(unsigned stride:{64u,96u}){
+                unsigned tail[20*24]{};
+                for(unsigned j=0;j<20;++j){
+                    auto* v=tail+j*(stride/4);
+                    v[0]=j<4?0x40000000:0;
+                    v[1]=j%2?0x3e000000:0xbe000000;
+                    v[12]=0x3c003c00;v[13]=0x32353c00;
+                    v[15]=j<16?0x3a723c00:0x38003c00;
+                }
+                D3D11_BOX box{0,0,0,sizeof(tail),1,1};
+                context->UpdateSubresource(heavyBuffer.Get(),0,&box,tail,0,0);
+                context->IASetVertexBuffers(0,1,&hv,&stride,&ho);
+                auto readTail=[&]{
+                    FT::num=0;FT::Corrected(context.Get(),30);
+                    require(FT::num==1 && FT::ReadVertices(context.Get(),0),"late companion readback");
+                    for(unsigned j=0;j<20;++j){
+                        float y{};memcpy(&y,FT::bytes[0]+j*stride+4,4);
+                        require(y==((j>=4 && j<16)?0.f:(j%2?.125f:-.125f)),"local tail isolation");
+                    }
+                };
+                require(anchor.Run(30,0,.25f,0,0,readTail,nullptr,spawn,endpoint,true,endpoint,3),"late companion draw");
+            }
+            // Replay a late orange sprite beside a distant copy and a different material.
+            for(unsigned stride:{64u,96u}){
+                unsigned embers[12*24]{};
+                for(unsigned j=0;j<12;j++){
+                    auto* v=embers+j*(stride/4);
+                    v[0]=j<4?0x40000000:0x3f400000;
+                    v[1]=j%2?0x3d800000:0xbd800000;
+                    v[12]=j>=8?0x5791609c:0x5791609b;
+                    v[13]=0x38004d7b;v[15]=0x38003c00;
+                }
+                D3D11_BOX box{0,0,0,sizeof(embers),1,1};
+                context->UpdateSubresource(heavyBuffer.Get(),0,&box,embers,0,0);
+                context->IASetVertexBuffers(0,1,&hv,&stride,&ho);
+                float at[3]{};
+                auto checkEmber=[&]{
+                    FT::num=0;FT::Corrected(context.Get(),18);
+                    require(FT::num==1 && FT::ReadVertices(context.Get(),0),"ember readback");
+                    for(unsigned j=0;j<12;j++){
+                        float y{};memcpy(&y,FT::bytes[0]+j*stride+4,4);
+                        require(y==((j>=4 && j<8)?0.f:(j%2?.0625f:-.0625f)),"local orange ember only");
+                    }
+                };
+                require(anchor.Run(18,0,.25f,0,0,checkEmber,nullptr,at,endpoint,true,endpoint,3),"late ember draw");
             }
             context->ClearState();
             FT::ventMode=true;
@@ -149,6 +346,34 @@ int main() {
             row.count=43;FT::CaptureVertices(context.Get(),buf.Get(),row);
             require(FT::num==1 && FT::ReadVertices(context.Get(),0),"vent quad range");
             FT::ventMode=false;
+            FT::num=0;row.count=1542;row.offset=0;row.stride=96;
+            desc.ByteWidth=1028*96;
+            ComPtr<ID3D11Buffer> ring;
+            require(SUCCEEDED(device->CreateBuffer(&desc,nullptr,&ring)),"large particle ring");
+            FT::CaptureVertices(context.Get(),ring.Get(),row);
+            require(FT::num==2 && FT::draws[0].count==1536 && FT::draws[1].count==6 &&
+                    FT::draws[1].offset==1024*96,"split large particle draw at quad boundary");
+            // Local cluster spans the recorder chunk boundary in a 96-byte stream.
+            unsigned mixed[1028*24]{};
+            for(unsigned j=0;j<1028;j++){
+                auto* v=mixed+j*24;
+                v[0]=j<948?0x40000000:0;
+                v[13]=0x3c000000;v[15]=0x3c00;v[23]=0x12345678;
+            }
+            context->UpdateSubresource(ring.Get(),0,nullptr,mixed,0,0);
+            auto* wide=ring.Get();step=96;begin=0;
+            context->IASetVertexBuffers(0,1,&wide,&step,&begin);
+            auto checkRing=[&]{
+                FT::num=0;FT::Corrected(context.Get(),1542);
+                require(FT::num==2 && FT::ReadVertices(context.Get(),0),"large flash readback");
+                for(unsigned j=0;j<1028;j++){
+                    auto* p=FT::bytes[j/1024]+96*(j%1024);
+                    float x{};unsigned tail{};
+                    memcpy(&x,p,4);memcpy(&tail,p+92,4);
+                    require(x==(j<948?2.f:.25f) && tail==0x12345678,"wide flash isolation");
+                }
+            };
+            require(anchor.Run(1542,0,.25f,0,0,checkRing),"wide flash draw");
             FT::num=0;FT::vertices.Reset();
             FT::frame=0;FT::captured=0;FT::staging.Reset();
         }

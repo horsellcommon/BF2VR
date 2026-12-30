@@ -1,6 +1,7 @@
 #pragma once
 #include <CameraAnchor.h>
 #include <atomic>
+#include <string_view>
 #include <algorithm>
 #include <cstdint>
 namespace BF2VR {
@@ -21,6 +22,11 @@ struct CoolingWindow {
 #ifdef BF2VR_DIAGNOSTICS
 inline std::atomic<uint64_t> ventUntil{};
 inline std::atomic<int> boreMm{0};
+inline std::atomic<unsigned> boreProfile{};
+inline std::atomic<uint64_t> boreTrim{};
+constexpr uint64_t PackBore(unsigned id,int height,int length){
+    return (uint64_t(id)<<32)|(uint64_t(uint16_t(height))<<16)|uint16_t(length);
+}
 inline std::atomic<uint64_t> triggerDown{},fireSent{},firstShotMs{},dispatchMs{};
 #endif
 inline void AdjustBore(Matrix4& muzzle,int mm){
@@ -40,12 +46,54 @@ inline Vec4 EffectPoint(const Matrix4& transform,Vec4 p){
             m.o.y+p.x*m.x.y+p.y*m.y.y+p.z*m.z.y,
             m.o.z+p.x*m.x.z+p.y*m.y.z+p.z*m.z.z,p.w};
 }
+// Accept only the standard blaster families. Special effects need separate verification.
+constexpr int BlasterColor(std::string_view path,bool flash){
+    if(flash && path=="FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz")return 0;
+    const std::string_view root=flash?"FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_":"FX/Weapons/BlasterBolts/FX_BlasterBolt_";
+    if(!path.starts_with(root))return -1;
+    path.remove_prefix(root.size());
+    if(flash){
+        for(std::string_view suffix:{"_Pistol","_SniperRifle","_LMG"})
+            if(path.ends_with(suffix)){path.remove_suffix(suffix.size());break;}
+    }else{
+        auto split=path.find_last_of('_');
+        if(split!=path.npos)path.remove_prefix(split+1);
+    }
+    if(path=="Red")return 0;
+    if(path=="Blue")return 1;
+    if(path=="Green")return 2;
+    if(path=="Yellow")return 3;
+    return -1;
+}
+constexpr bool BlasterFlash(std::string_view name){
+    constexpr std::string_view root="FX/Weapons/Muzzleflashes/Blaster/";
+    if(!name.starts_with(root))return false;
+    name.remove_prefix(root.size());
+    const auto split=name.find("_Muzz");
+    if(!split || split==name.npos || name.find('/')!=name.npos)return false;
+    const auto suffix=name.substr(split+5);
+    return suffix.empty() || suffix.starts_with("_");
+}
+// Use only the axial part of the local emitter for variable-length barrels.
+inline float FlashExtension(unsigned profile,float z){
+    return (profile==16308 || profile==10992) && std::abs(z)<=.23f ? z : 0.f;
+}
+inline bool FlashSocketMatch(const Matrix4& local){
+    const auto& p=local.o;
+    if(!(local.z.y<-.97f))return false;
+    if(p.x*p.x+p.y*p.y+p.z*p.z<.015f*.015f)return true;
+    // An attachment can place the emitter on either side of the muzzle plane.
+    // Keep a tight radial gate and require alignment with the local bore.
+    const bool verticalMount=p.x*p.x<.01f*.01f && p.y>=-.06f && p.y<=-.035f;
+    return (p.x*p.x+p.y*p.y<.035f*.035f || verticalMount) && p.z>=-.23f && p.z<=.23f;
+}
 // A shot inherits its native spread once. Translation never applies to velocity.
 inline bool RedirectRifle(const Matrix4& socket,const Matrix4& muzzle,Vec4 velocity,Vec4& out){
     if(!ValidRigid(socket)||!ValidRigid(muzzle))return false;
     const auto speed=[](Vec4 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);};
     const float v=speed(velocity);
-    if(!(v>=690 && v<=710))return false;
+    // Candidate range for fast infantry bolts. Retain native speed and spread.
+    if(!(v>=250 && v<=2500))return false;
     auto local=InverseRigid(socket);
     local.o={};
     auto relative=EffectPoint(local,velocity);
@@ -74,6 +122,27 @@ struct WeaponRay {
 };
 // Transform any native weapon socket, including vents, with the same rigid
 // motion as the rendered model. Keep roll and the socket's own orientation.
+inline Vec4 MeshFlashPoint(const Matrix4& grip,Vec4 tip){
+    // Same bone-6 anchor and X/Z reversal as the first-person shader.
+    return EffectPoint(grip,{-tip.x,tip.y+.035f,-tip.z-.030f,1});
+}
+inline bool BoreCandidate(const WeaponRay& ray,Vec4 point,float& distance){
+    const float x=point.x-ray.origin.x,y=point.y-ray.origin.y,z=point.z-ray.origin.z;
+    const float along=x*ray.direction.x+y*ray.direction.y+z*ray.direction.z;
+    if(!(along>=-.035f && along<=.32f && along>distance &&
+          x*x+y*y+z*z-along*along<.045f*.045f))return false;
+    distance=along;
+    return true;
+}
+inline Vec4 FlashBase(const WeaponRay& ray,const Matrix4& grip,unsigned profile){
+    auto base=ray.At(.010f);
+    if(profile==16308){
+        base.x+=.005f*grip.y.x;
+        base.y+=.005f*grip.y.y;
+        base.z+=.005f*grip.y.z;
+    }
+    return base;
+}
 struct WeaponPlacement {
     Matrix4 model{},muzzle{};
     Matrix4 Attach(const Matrix4& nativeModel,const Matrix4& socket) const {
@@ -108,6 +177,14 @@ inline bool PlaceWeapon(const Matrix4& grip,const Matrix4& model,const Matrix4& 
     out={placed,ComposeRigid(placed,tip)};
 #ifdef BF2VR_DIAGNOSTICS
     AdjustBore(out.muzzle,boreMm.load());
+    const auto trim=boreTrim.load();
+    if(trim && (trim>>32)==boreProfile.load()){
+        AdjustBore(out.muzzle,int16_t(trim>>16));
+        const float extension=.001f*int16_t(trim);
+        out.muzzle.o.x+=extension*out.muzzle.z.x;
+        out.muzzle.o.y+=extension*out.muzzle.z.y;
+        out.muzzle.o.z+=extension*out.muzzle.z.z;
+    }
 #endif
     return ValidRigid(out.muzzle);
 }

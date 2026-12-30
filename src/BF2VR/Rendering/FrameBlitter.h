@@ -68,7 +68,11 @@ float4 ShotPS(Vertex v) : SV_Target {
     float hot=1-smoothstep(3,13,radius);
     float bloom=1-smoothstep(0,51,radius);
     float3 ignition=float3(1,.9,.72)*hot+float3(1,.43,.075)*plume+float3(.88,.205,.035)*bloom;
-    return float4(float3(1,.32,.18)*core+float3(.7,.02,0)*halo+ignition*dims.z,0);
+    float3 c=float3(1,.32,.18)*core+float3(.7,.02,0)*halo;
+    if(dims.w==1)c=c.bgr;
+    if(dims.w==2)c=c.grb;
+    if(dims.w==3)c.g=c.r*.85;
+    return float4(c+ignition*dims.z,0);
 }
 float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 )";
@@ -122,7 +126,7 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         hr=device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&next);
         if(SUCCEEDED(hr))pixel=next;return hr;
     }
-    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,float aimX=8.f,float aimY=8.f,const float* shot=nullptr,float flash=1.f) {
+    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,float aimX=8.f,float aimY=8.f,const float* shot=nullptr,float flash=1.f,int color=0) {
         if (!context || !output) return E_INVALIDARG;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
@@ -185,7 +189,7 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         context->OMSetRenderTargets(0, nullptr, nullptr);
         if(guarded)guard.Finish(context.Get(),output);
         if(shot && shotPixel){
-            const float data[]={shot[0],shot[1],shot[2],shot[3],540.f*viewport.Width/viewport.Height,540.f,flash,0};
+            const float data[]={shot[0],shot[1],shot[2],shot[3],540.f*viewport.Width/viewport.Height,540.f,flash,float(color)};
             context->UpdateSubresource(shotData.Get(),0,nullptr,data,0,0);
             context->OMSetRenderTargets(1,&output,nullptr);
             context->OMSetBlendState(shotBlend.Get(),nullptr,0xffffffff);

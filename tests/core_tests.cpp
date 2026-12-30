@@ -241,6 +241,67 @@ int main() {
             require(BF2VR::RedirectRifle(tip,target,{3,4,700,7},redirected) &&
                 std::abs(redirected.x+700)<.001f && redirected.y==4 && redirected.z==3 &&
                 redirected.w==7,"shot preserves spread and speed independent of translation");
+            require(BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz",true)==0 &&
+                BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_Pistol",true)==0 &&
+                BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_SniperRifle",true)==0 &&
+                BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_Unknown",true)<0,"Imperial flash variants");
+#ifdef BF2VR_DIAGNOSTICS
+            BF2VR::boreProfile=35433;BF2VR::boreTrim=BF2VR::PackBore(35433,-10,30);
+            BF2VR::WeaponRay trimmedRay{},stock{};
+            require(BF2VR::MakeWeaponRay(aimCamera,aimCamera,tip,trimmedRay),"trimmed muzzle");
+            BF2VR::boreProfile=30393;
+            require(BF2VR::MakeWeaponRay(aimCamera,aimCamera,tip,stock) &&
+                std::abs(trimmedRay.origin.y-stock.origin.y+.010f)<1e-5f &&
+                std::abs(trimmedRay.origin.z-stock.origin.z+.030f)<1e-5f,"weapon trim isolation");
+            BF2VR::boreTrim=0;BF2VR::boreProfile=0;
+#endif
+            require(BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_ClusterShot_Muzz") &&
+                BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_DL18Mod") &&
+                !BF2VR::BlasterFlash("FX/Weapons/Tracer/FX_Tracer_ClusterShot") &&
+                !BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_Test_MuzzleOther"),"flash family gate");
+            {
+                BF2VR::WeaponRay visualRay{{0,0,0,1},{0,0,1,0}};
+                Matrix4 tilted{};tilted.y={1,0,0,0};
+                float best=-1;
+                require(BF2VR::BoreCandidate(visualRay,{0,0,.02f,1},best) &&
+                        BF2VR::BoreCandidate(visualRay,{0,.01f,.08f,1},best) &&
+                        !BF2VR::BoreCandidate(visualRay,{0,.09f,.12f,1},best) &&
+                        !BF2VR::BoreCandidate(visualRay,{0,0,.04f,1},best) &&
+                        !BF2VR::BoreCandidate(visualRay,{0,0,.5f,1},best),"nearest axis and farthest barrel");
+                Matrix4 gripTip{};gripTip.x.x=gripTip.y.y=gripTip.z.z=1;
+                auto stockTip=BF2VR::MeshFlashPoint(gripTip,{0,.07f,.6074f,1});
+                auto longTip=BF2VR::MeshFlashPoint(gripTip,{0,.07f,.6626f,1});
+                require(std::abs(stockTip.z-longTip.z-.0552f)<.00001f &&
+                    std::abs(stockTip.y-.105f)<.00001f,"A280 barrel tip in grip space");
+                const auto flashBase=BF2VR::FlashBase(visualRay,tilted,16308);
+                require(flashBase.x==.005f && flashBase.z==.010f &&
+                        BF2VR::FlashBase(visualRay,tilted,10992).x==0 &&
+                        visualRay.origin.z==0,"visual flash trim follows grip only");
+                require(BF2VR::FlashExtension(16308,.087f)==.087f &&
+                        BF2VR::FlashExtension(10992,.058f)==.058f &&
+                        BF2VR::FlashExtension(10992,0)==0 &&
+                        BF2VR::FlashExtension(25308,-.065f)==0,"variable barrel visual offsets");
+                Matrix4 local{};local.z.y=-.99f;local.o.z=.086f;
+                require(BF2VR::FlashSocketMatch(local),"forward attachment");
+                local.o.z=-.156f;
+                require(BF2VR::FlashSocketMatch(local),"rear attachment");
+                local.o.x=.04f;
+                require(!BF2VR::FlashSocketMatch(local),"lateral rejection");
+                local.o.x=.0002f;local.o.y=-.0497f;local.o.z=.0578f;
+                require(BF2VR::FlashSocketMatch(local),"low pistol emitter");
+                local.o.x=.02f;
+                require(!BF2VR::FlashSocketMatch(local),"off axis low emitter");
+                local.o.x=0;local.o.y=0;local.o.z=.25f;
+                require(!BF2VR::FlashSocketMatch(local),"distant rejection");
+                local.o.z=0;local.z.y=0;
+                require(!BF2VR::FlashSocketMatch(local),"orientation rejection");
+            }
+            for(float speed:{350.f,500.f,900.f,1400.f,2000.f})
+                require(BF2VR::RedirectRifle(tip,target,{0,0,speed,5},redirected) &&
+                    std::abs(redirected.x+speed)<.001f && redirected.w==5,"infantry projectile retains speed");
+            require(BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Blue",true)==1 &&
+                BF2VR::BlasterColor("FX/Weapons/BlasterBolts/FX_BlasterBolt_Pistol_Red",false)==0 &&
+                BF2VR::BlasterColor("FX/Weapons/OverHeat/FX_OverHeat_Weapon_Generic",true)<0,"blaster effect families");
             require(!BF2VR::RedirectRifle(tip,target,{0,0,-700,0},redirected) &&
                 !BF2VR::RedirectRifle(tip,target,{0,0,50,0},redirected) &&
                 !BF2VR::RedirectRifle(tip,Matrix4{},{0,0,700,0},redirected),"reject unrelated shots");

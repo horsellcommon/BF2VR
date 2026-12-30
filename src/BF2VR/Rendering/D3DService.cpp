@@ -43,6 +43,7 @@
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
 #include <WeaponProbe.h>
+#include <DirectXPackedVector.h>
 #include <WeaponRay.h>
 #include "FlashTrace.h"
 #include "FlashAnchor.h"
@@ -60,6 +61,111 @@ EyeStripTrace eyeTrace,sourceTrace,rotatedTrace;
 RotationTrace rotation;
 WeaponProbe weaponProbe;
 FlashAnchor flashAnchor;
+// Sample indexed weapon sections once per layout. Never wait for a GPU readback.
+struct BarrelSurvey {
+    using Buffer=Microsoft::WRL::ComPtr<ID3D11Buffer>;
+    struct Key {unsigned profile,count,start,stride,offset,vb,ib;bool operator==(const Key&)const=default;};
+    Key seen[256]{},pending{};
+    std::array<unsigned,32> parts{},previous{};
+    unsigned partCount{},stable{};
+    Vec4 tips[256]{};
+    bool equipped[256]{},current[256]{};
+    Vec4 Target(const WeaponRay& ray,const Matrix4& grip,unsigned profile,bool& measured)const{
+        Vec4 result=FlashBase(ray,grip,profile);
+        unsigned selected=0;
+        float distance=-1.f;
+        measured=false;
+        for(unsigned i=0;i<used;i++){
+            if(!equipped[i] || seen[i].profile!=profile || !tips[i].w)continue;
+            auto point=MeshFlashPoint(grip,tips[i]);
+            if(BoreCandidate(ray,point,distance)){result=point;measured=true;selected=seen[i].count;}
+        }
+        static unsigned previousProfile{},previousSection{};
+        if(profile!=previousProfile || selected!=previousSection){
+            previousProfile=profile;previousSection=selected;
+            Logging::Log(std::format("[BORE_SELECT] profile={} section={} measured={} axial_mm={:.1f}",profile,selected,measured,measured?distance*1000:0.f));
+        }
+        return result;
+    }
+    void Record(unsigned count){
+        if(partCount<parts.size())parts[partCount++]=count;
+    }
+    void Report(){
+        std::sort(parts.begin(),parts.begin()+partCount);
+        if(parts!=previous){previous=parts;stable=0;}
+        else if(stable<10 && ++stable==10 && partCount){
+            std::string ids;
+            for(unsigned i=0;i<partCount;i++)ids+=std::to_string(parts[i])+",";
+            Logging::Log(std::format("[BORE_PARTS] profile={} sections={}",boreProfile.load(),ids));
+        }
+        for(unsigned i=0;i<used;i++){equipped[i]=current[i];current[i]=false;}
+        parts.fill(0);partCount=0;
+    }
+    unsigned used{};
+    Buffer vertices,indices;
+    void Sample(ID3D11DeviceContext* ctx,unsigned profile,unsigned count,unsigned start){
+        Record(count);
+        if(!profile||!count||count>65536)return;
+        Buffer v,b;UINT stride{},offset{},io{};DXGI_FORMAT fmt{};
+        ctx->IAGetVertexBuffers(0,1,&v,&stride,&offset);
+        ctx->IAGetIndexBuffer(&b,&fmt,&io);
+        if(!v||!b||fmt!=DXGI_FORMAT_R16_UINT||io||stride<12)return;
+        D3D11_BUFFER_DESC vd{},bd{};v->GetDesc(&vd);b->GetDesc(&bd);
+        if(vd.ByteWidth>2097152||bd.ByteWidth>1048576||start>bd.ByteWidth/2||count>bd.ByteWidth/2-start)return;
+        Key key{profile,count,start,stride,offset,vd.ByteWidth,bd.ByteWidth};
+        for(unsigned j=0;j<used;j++)if(seen[j]==key){current[j]=true;return;}
+        if(vertices||used>=256)return;
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;ctx->GetDevice(&dev);
+        auto stage=[&](ID3D11Buffer* src,unsigned size,Buffer& dst){
+            D3D11_BUFFER_DESC d{};d.ByteWidth=size;d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            if(FAILED(dev->CreateBuffer(&d,nullptr,&dst)))return false;
+            ctx->CopyResource(dst.Get(),src);return true;
+        };
+        if(!stage(v.Get(),key.vb,vertices)||!stage(b.Get(),key.ib,indices)){vertices.Reset();indices.Reset();return;}
+        pending=key;current[used]=true;seen[used++]=key;
+    }
+    void Poll(ID3D11DeviceContext* ctx){
+        if(!vertices)return;
+        D3D11_MAPPED_SUBRESOURCE v{},b{};
+        if(FAILED(ctx->Map(vertices.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&v)))return;
+        if(FAILED(ctx->Map(indices.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&b))){ctx->Unmap(vertices.Get(),0);return;}
+        const auto k=pending;
+        float lo[3]={100,100,100},hi[3]={-100,-100,-100};unsigned valid=0,raw[3]{};
+        for(unsigned i=0;i<k.count;i++){
+            const auto id=static_cast<const unsigned short*>(b.pData)[k.start+i];
+            const size_t pos=k.offset+size_t(id)*k.stride;
+            if(pos+12>k.vb)continue;
+            const auto* src=static_cast<const char*>(v.pData)+pos;
+            if(!i)memcpy(raw,src,12);
+            unsigned short packed[4];memcpy(packed,src,sizeof(packed));
+            if((packed[3]&0x7fff)!=0x3c00)continue;
+            float xyz[3];
+            for(int a=0;a<3;a++)xyz[a]=DirectX::PackedVector::XMConvertHalfToFloat(packed[a]);
+            if(!(fabs(xyz[0])<4 && fabs(xyz[1])<4 && fabs(xyz[2])<4))continue;
+            for(int a=0;a<3;a++){lo[a]=(std::min)(lo[a],xyz[a]);hi[a]=(std::max)(hi[a],xyz[a]);}
+            ++valid;
+        }
+        if(valid==k.count && hi[2]>.1f && hi[2]<2.f){
+            float left=10,right=-10,bottom=10,top=-10;
+            for(unsigned i=0;i<k.count;i++){
+                const auto id=static_cast<const unsigned short*>(b.pData)[k.start+i];
+                unsigned short packed[4];
+                memcpy(packed,static_cast<const char*>(v.pData)+k.offset+size_t(id)*k.stride,8);
+                using DirectX::PackedVector::XMConvertHalfToFloat;
+                if(XMConvertHalfToFloat(packed[2])<hi[2]-.002f)continue;
+                float x=XMConvertHalfToFloat(packed[0]),y=XMConvertHalfToFloat(packed[1]);
+                left=(std::min)(left,x);right=(std::max)(right,x);
+                bottom=(std::min)(bottom,y);top=(std::max)(top,y);
+            }
+            if(right>left && top>bottom && fabs(left+right)<.05f){
+                tips[used-1]={(left+right)*.5f,(top+bottom)*.5f,hi[2],1};
+                Logging::Log(std::format("[BORE_TIP] profile={} section={} xyz={:.4f},{:.4f},{:.4f}",k.profile,k.count,tips[used-1].x,tips[used-1].y,hi[2]));
+            }
+        }
+        ctx->Unmap(vertices.Get(),0);ctx->Unmap(indices.Get(),0);vertices.Reset();indices.Reset();
+        Logging::Log(std::format("[BORE_MESH] profile={} section={}/{} stride={} valid={} bounds=({:.4f},{:.4f},{:.4f})..({:.4f},{:.4f},{:.4f}) sample={:x}/{:x}/{:x}",k.profile,k.count,k.start,k.stride,valid,lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],raw[0],raw[1],raw[2]));
+    }
+} barrelSurvey;
 WeaponMotion weaponMotion;
 WeaponRay barrelRay{};Matrix4 barrelGrip{};Vec2 barrelAim{};uintptr_t barrelWeapon{};
 bool barrelValid=false,automaticCooling=false;
@@ -92,6 +198,7 @@ void UpdateWeaponMotion(bool ready) {
                 (weaponMotion.pairMode&WeaponMotion::ControllerOrientation)!=0);
             WeaponProbe::tracking=true;
             const int profile=GripProfiles::active.load();
+            boreProfile=profile>=0 && profile<GripProfiles::count?GripProfiles::ids[profile]:0;
             WeaponRay ray{};Matrix4 model{},muzzle{};
             if(profile>=0 && profile<GripProfiles::count &&
                (weaponMotion.pairMode&WeaponMotion::ControllerOrientation) &&
@@ -101,6 +208,14 @@ void UpdateWeaponMotion(bool ready) {
                 barrelEye=OpenXRService::RenderEye();
                 barrelRay=ray;barrelGrip=delta;barrelValid=true;
             }
+        }
+    }
+    if(barrelValid){
+        static int previousProfile=-1;
+        const int active=GripProfiles::active.load();
+        if(active>=0 && active<GripProfiles::count && active!=previousProfile){
+            previousProfile=active;
+            Logging::Log(std::format("[BOLT] weapon profile={}",GripProfiles::ids[active]));
         }
     }
     automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
@@ -396,13 +511,22 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     if(rotation.active.load(std::memory_order_relaxed))
         (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
     FlashTrace::Draw(context,context==D3DService::pContext,kind,count,instances,start,base,first);
-    if(kind==2 && (count==204||count==240) && instances==1 && !base && !first &&
+    if(kind==2 && FlashAnchor::Matches(count,true) &&
+       (count>=96 || (count<=54 && boreProfile.load()==23106) || (!automaticCooling && GetTickCount64()>=ventUntil.load())) && instances==1 && !base && !first &&
        context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
        barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
        !(GetAsyncKeyState(VK_F4)&0x8000)){
-        Vec4 tip{};
-        if(BF2Service::FlashTarget(barrelWeapon,barrelRay.origin,tip)&&
-           flashAnchor.Run(count,start,tip.x,tip.y,tip.z,original))return;
+        Vec4 tip{},spawn{};
+        auto trackedDraw=[&]{ FlashTrace::Corrected(context,count);original(); };
+        Vec4 clusterTip{};
+        bool measured{};
+        const auto basePoint=barrelSurvey.Target(barrelRay,barrelGrip,boreProfile.load(),measured);
+        auto ahead=WeaponRay{basePoint,barrelRay.direction}.At(.20f);
+        unsigned mode{};
+        if(BF2Service::FlashTarget(barrelWeapon,basePoint,tip,spawn,&ahead,&clusterTip,measured,boreProfile.load()==23106,&mode)){
+            if(flashAnchor.Run(count,start,tip.x,tip.y,tip.z,trackedDraw,nullptr,&spawn.x,
+                clusterTip.w?&clusterTip.x:nullptr,mode==3,&clusterTip.x,mode))return;
+        }
     }
     if(kind==2 && count && count<=240 && count%6==0 && instances==1 && !base && !first &&
        context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
@@ -453,6 +577,7 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         if(const auto* section=WeaponProbe::CapturedSection(context,count,start)) {
             const bool model=!preview && (weaponMotion.pairMode&WeaponMotion::ModelGrip);
             if(model && section->primary)weaponProbe.Observe(section->primary);
+            if(model)barrelSurvey.Sample(context,section->primary?section->primary:boreProfile.load(),count,start);
             weaponProbe.Run(original,false,model,barrel);
             return;
         }
@@ -913,6 +1038,15 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                    NearTrail(barrelRay,1.f/std::tan(Runtime::cameraFov.load()*.00872664626f),trail)){
                     const auto& o=barrelRay.origin;
                     aim={int(barrelEye),o.x,o.y,o.z,trail[0],trail[1]};
+                    Vec4 tip{},spawn{};
+                    bool measured{};
+                    const auto basePoint=barrelSurvey.Target(barrelRay,barrelGrip,boreProfile.load(),measured);
+                    const auto ahead=WeaponRay{basePoint,barrelRay.direction}.At(.20f);
+                    if(BF2Service::FlashTarget(barrelWeapon,basePoint,tip,spawn,&ahead,nullptr,measured)){
+                        aim.located=true;
+                        memcpy(aim.muzzle,&tip.x,sizeof(aim.muzzle));
+                        memcpy(aim.spawn,&spawn.x,sizeof(aim.spawn));
+                    }
                 }
                 if(Runtime::desktopAuditOnly && FlashTrace::frame){
                     Matrix4 model{},socket{};uintptr_t weapon{};
@@ -923,6 +1057,8 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
             }
             if(Runtime::desktopAuditOnly && GetForegroundWindow()==gameWindow && !FlashTrace::frame)
                 FlashTrace::VentTick((GetAsyncKeyState('R')&0x8000)!=0,(GetAsyncKeyState(VK_F3)&0x8000)!=0);
+            barrelSurvey.Report();
+            barrelSurvey.Poll(pContext);
             weaponProbe.NextFrame();
             MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
@@ -996,17 +1132,14 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             }
                         }
 #endif
-                        Vec2 mark{8,8};float segment[4]{};bool showShot=false;
+                        Vec2 mark{8,8};
                         bool guardEligible=desc.BufferCount==3 && desc.SwapEffect==DXGI_SWAP_EFFECT_DISCARD;
 #ifdef BF2VR_DIAGNOSTICS
                         const bool current=barrelValid && WeaponProbe::tracking &&
                             barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye();
                         const bool gameplay=current && AllowGameplayHudTransform();
                         BF2Service::PublishEffectGrip(gameplay?barrelWeapon:0,barrelGrip);
-                        if(gameplay){
-                            mark=barrelAim;
-                            showShot=BF2Service::ShotVisible(barrelWeapon) && NearTrail(barrelRay,1.f/std::tan(Runtime::cameraFov.load()*.00872664626f),segment);
-                        }
+                        if(gameplay)mark=barrelAim;
                         static unsigned total=0,valid=0,visible=0;
                         ++total;valid+=current;visible+=std::abs(mark.x)<1 && std::abs(mark.y)<1;
                         if(total==300) {
@@ -1017,8 +1150,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
 #endif
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
                             OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair,
-                            guardEligible ? OpenXRService::RenderEye() : -1,mark.x,mark.y,showShot?segment:nullptr,
-                            0.f);
+                            guardEligible ? OpenXRService::RenderEye() : -1,mark.x,mark.y,nullptr,0.f,0);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));

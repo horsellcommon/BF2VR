@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <algorithm>
 #include <format>
 #include <Logging.h>
 #include <mutex>
@@ -52,48 +53,79 @@ inline bool ReadArgs(ID3D11DeviceContext* ctx,UINT flags){
     return true;
 }
 // Desktop vent sampling includes the scenery batches sharing the particle ring.
-constexpr unsigned block=256*4*64;
+constexpr unsigned block=256*4*96;
 inline bool ventMode{};
 inline unsigned delayMs{};
 inline Microsoft::WRL::ComPtr<ID3D11Buffer> vertices;
 inline unsigned char bytes[96][block];
 inline Row draws[96];
 inline unsigned num{};
-struct Aim {int eye;float x,y,z,u,v;};
+struct Aim {int eye;float x,y,z,u,v;float muzzle[3]{},spawn[3]{};bool located{};};
 inline Aim aims[10];
+inline unsigned captureProfile{};
 inline void CaptureVertices(ID3D11DeviceContext* ctx,ID3D11Buffer* vb,const Row& r){
-    if(!vb||r.kind!=2||r.instances!=1||r.base||r.first||r.stride!=64||
-       (ventMode ? (!r.count||r.count%6||r.count>1536) : (r.count!=204&&r.count!=240))||r.start%6||r.offset%64)return;
+    if(!vb||r.kind!=2||r.instances!=1||r.base||r.first||(r.stride!=64&&r.stride!=96)||
+       (!r.count||r.count%6||r.count>12288u)||r.start%6||r.offset%4)return;
     std::lock_guard guard(lock);
     if(!frame||frame!=r.frame||num>=96)return;
+    if(!ventMode && captureProfile==23106 && r.count>90)return;
+    // Sample the oversized particle ring during the first few visible frames.
+    if(r.count>1536 && (ventMode || r.frame%10>4))return;
+    if(!ventMode && r.stride==96 && r.count<=1536 && num>=8 && r.count>240)return;
+    const UINT chunks=(r.count+1535)/1536;
+    if(chunks>96-num)return;
     D3D11_BUFFER_DESC desc{};vb->GetDesc(&desc);
-    const UINT length=r.count/6*256;
+    const UINT length=r.count/6*4*r.stride;
     if(desc.ByteWidth<length||r.offset>desc.ByteWidth-length)return;
     if(!vertices){
         Microsoft::WRL::ComPtr<ID3D11Device> device;ctx->GetDevice(&device);
         D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(bytes);d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         if(FAILED(device->CreateBuffer(&d,nullptr,&vertices)))return;
     }
-    D3D11_BOX box{r.offset,0,0,r.offset+length,1,1};
-    ctx->CopySubresourceRegion(vertices.Get(),0,num*block,0,0,vb,0,&box);
-    draws[num++]=r;
+    for(UINT k=0;k<r.count;k+=1536){
+        Row part=r;
+        part.count=(std::min)(1536u,r.count-k);
+        part.offset+=k/6*4*r.stride;
+        part.start+=k;
+        const UINT end=part.offset+part.count/6*4*r.stride;
+        D3D11_BOX box{part.offset,0,0,end,1,1};
+        ctx->CopySubresourceRegion(vertices.Get(),0,num*block,0,0,vb,0,&box);
+        draws[num++]=part;
+    }
 }
 inline bool ReadVertices(ID3D11DeviceContext* ctx,UINT flags){
     if(!num)return true;
     D3D11_MAPPED_SUBRESOURCE m{};
     if(FAILED(ctx->Map(vertices.Get(),0,D3D11_MAP_READ,flags,&m)))return false;
     for(unsigned i=0;i<num;++i)
-        memcpy(bytes[i],static_cast<const char*>(m.pData)+i*block,draws[i].count/6*256);
+        memcpy(bytes[i],static_cast<const char*>(m.pData)+i*block,draws[i].count/6*4*draws[i].stride);
     ctx->Unmap(vertices.Get(),0);
     return true;
 }
-inline bool BeginFlash(){
+struct MotionGate {
+    uintptr_t weapon{};
+    ULONGLONG at{};
+    float x{},y{},z{};
+    bool moving(uintptr_t id,ULONGLONG now,float a,float b,float c){
+        const float dx=a-x,dy=b-y,dz=c-z;
+        const bool result=id && id==weapon && now-at<=270 && dx*dx+dy*dy+dz*dz>.0025f;
+        weapon=id;at=now;x=a;y=b;z=c;
+        return result;
+    }
+};
+inline bool BeginFlash(unsigned profile,uintptr_t weapon,float x,float y,float z){
     std::lock_guard guard(lock);
     static ULONGLONG last{};
     const auto now=GetTickCount64();
-    if(ventMode||sample>=8 || waitFrames || ready || frame || now-last<350)return false;
+    static MotionGate gate;
+    const bool moving=gate.moving(weapon,now,x,y,z);
+    static unsigned perProfile{};
+    if(ventMode||sample>=32 || waitFrames || ready || frame || now-last<350)return false;
+    if(captureProfile!=profile){captureProfile=profile;perProfile=0;}
+    if(perProfile>=3 || (!moving && perProfile>=1 && now-last<1400))return false;
+    ++perProfile;
     last=now;
-    num=used=dropped=captured=0;remaining=6;
+    num=used=dropped=captured=0;remaining=9;
     shotStart=shots;flashStart=flashes;
     suppressed=false;
     frame=++sample*10;
@@ -152,6 +184,16 @@ inline void Draw(ID3D11DeviceContext* ctx,bool immediate,unsigned kind,unsigned 
     if(frame!=f)return;
     if(used<32768)rows[used++]=r;else ++dropped;
 }
+// Sample the corrected GPU buffer before the original draw restores the input.
+inline void Corrected(ID3D11DeviceContext* ctx,UINT count){
+    const auto f=frame.load();
+    if(!f)return;
+    Row r{f,2,count,1};
+    Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+    ctx->IAGetVertexBuffers(0,1,&vb,&r.stride,&r.offset);
+    r.texture=~uintptr_t{};
+    CaptureVertices(ctx,vb.Get(),r);
+}
 inline void Present(ID3D11DeviceContext* ctx,Aim aim){
     std::lock_guard guard(lock);
     if(waitFrames){
@@ -173,17 +215,21 @@ inline void Save(const std::filesystem::path& folder){
     }
     // The render thread leaves the array untouched while ready is set.
     std::ofstream geo(folder/((ventMode?"VentGeometry":"FlashGeometry")+std::to_string(batch)+".csv"));
+    geo.precision(9);
     geo<<"frame,texture,eye,x,y,z,u,v,vertex";
-    for(int j=0;j<16;++j)geo<<",word"<<j;
-    if(ventMode)geo<<",draw,delayMs";
+    for(int j=0;j<24;++j)geo<<",word"<<j;
+    geo<<",draw,delayMs,profile,stride,located,mx,my,mz,sx,sy,sz,corrected";
     geo<<'\n';
     for(unsigned i=0;i<num;++i){
         const auto& r=draws[i];const auto& a=aims[r.frame%10];
         for(unsigned k=0;k<r.count/6*4;++k){
-            unsigned words[16];memcpy(words,bytes[i]+k*64,64);
+            unsigned words[24]{};memcpy(words,bytes[i]+k*r.stride,r.stride);
             geo<<r.frame<<','<<r.texture<<','<<a.eye<<','<<a.x<<','<<a.y<<','<<a.z<<','<<a.u<<','<<a.v<<','<<k;
             for(auto w:words)geo<<','<<w;
-            if(ventMode)geo<<','<<i<<','<<delayMs;
+            geo<<','<<i<<','<<delayMs<<','<<captureProfile<<','<<r.stride<<','<<a.located;
+            for(float v:a.muzzle)geo<<','<<v;
+            for(float v:a.spawn)geo<<','<<v;
+            geo<<','<<(r.texture==~uintptr_t{});
             geo<<'\n';
         }
     }

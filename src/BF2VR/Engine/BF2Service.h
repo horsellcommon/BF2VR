@@ -32,8 +32,8 @@ class BF2Service {
     static void StartEffectAudit();
     static bool CoolingActive(uintptr_t weapon);
     static bool VentPose(uintptr_t weapon,const Matrix4& grip,Matrix4& source,Matrix4& target);
-    static bool FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target);
-    static bool ShotVisible(uintptr_t weapon);
+    static bool FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target,Vec4& spawn,const Vec4* ahead=nullptr,Vec4* clusterTip=nullptr,bool measured=false,bool ring=false,unsigned* mode=nullptr);
+    static bool ShotVisible(uintptr_t weapon,int& color);
     static void PrepareFlashGrip(uintptr_t weapon,const Matrix4& grip);
     static void PublishEffectGrip(uintptr_t weapon,const Matrix4& grip);
     static void ReportEffects(const std::filesystem::path& folder);

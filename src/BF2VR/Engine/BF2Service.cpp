@@ -396,6 +396,7 @@ struct VisualEvent {
     bool cooling{}, eligible{}, shifted{};
     unsigned parts{3};
     bool projectile{};
+    Vec4 flashLocal{};bool measuredFlash{};
     float speed{},startError{},nativeDot{},trackedDot{};
 };
 constexpr unsigned visualCapacity=2048;
@@ -450,16 +451,17 @@ void CompareFlash(safetyhook::Context& ctx){
         return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),&dst,sizeof(dst),nullptr);
     };
     uintptr_t name{},weapon{},soldier{};
-    constexpr char asset[]="FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red";
-    char label[sizeof(asset)]{};
+    char label[96]{};
     Matrix4 pose{},model{},socket{};
-    if(!read(ctx.rdx+0x18,name)||!read(name,label)||memcmp(label,asset,sizeof(asset))||
+    if(!read(ctx.rdx+0x18,name)||!read(name,label)||!BlasterFlash(std::string_view(label,strnlen(label,sizeof(label))))||
        !read(ctx.rbp-0x60,pose)||!ValidRigid(pose)||!LocalWeaponPoses(model,socket,soldier,weapon)||
-       weapon!=grip.weapon||!ValidRigid(socket)||PositionError(socket.o,pose.o)>.015f*.015f||
-       ComposeRigid(InverseRigid(socket),pose).z.y>=-.97f)return;
+       weapon!=grip.weapon||!ValidRigid(socket)||!FlashSocketMatch(ComposeRigid(InverseRigid(socket),pose)))return;
     DWORD pid{};
     GetWindowThreadProcessId(GetForegroundWindow(),&pid);
-    if(pid==GetCurrentProcessId() && FlashTrace::BeginFlash()){
+    WeaponPlacement placement{};
+    if(pid!=GetCurrentProcessId()||!PlaceWeapon(grip.world,model,socket,placement))return;
+    const auto& p=placement.muzzle.o;
+    if(FlashTrace::BeginFlash(boreProfile.load(),weapon,p.x,p.y,p.z)){
         ctx.rdx=0;
         ctx.rip=GameAddress(0x14187f5aa);
     }
@@ -488,7 +490,12 @@ void FreeFlash(safetyhook::Context& ctx){
     ++replacedFlash;
 }
 struct ShotSample { uintptr_t weapon{}; ULONGLONG time{}; };
-ShotSample lastShot{};
+ShotSample lastShot{},colorSample{};
+Vec4 flashOrigin{};
+bool clusterFlash{};
+float flashExtension{};
+int trailColor{};
+std::atomic<unsigned> observedSpeed{},rejectedVelocity{};
 CoolingWindow coolingWindow{};
 std::atomic<unsigned> nearbyShots{},ownedShots{},aimedShots{},baselineShots{},initCalls{};
 void AimRifle(safetyhook::Context& ctx){
@@ -526,8 +533,10 @@ void AimRifle(safetyhook::Context& ctx){
     if(pid!=GetCurrentProcessId()||!(PositionError(start,tip)<4.f))return;
     WeaponPlacement placement{};
     Vec4 next{};
+    const float speed=std::sqrt(velocity.x*velocity.x+velocity.y*velocity.y+velocity.z*velocity.z);
+    if(speed>=0 && speed<100000)observedSpeed=unsigned(speed+.5f);
     if(!PlaceWeapon(grip.world,model,socket,placement)||
-       !RedirectRifle(socket,placement.muzzle,velocity,next))return;
+       !RedirectRifle(socket,placement.muzzle,velocity,next)){++rejectedVelocity;return;}
     if(GetAsyncKeyState(VK_F6)&0x8000){++baselineShots;return;}
     const auto& o=placement.muzzle.o;
     if(!(PositionError(o,tip)<16.f))return;
@@ -790,10 +799,11 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
     event.caller-=base;
     event.time=GetTickCount64();
     event.cooling=CoolingAsset(event.asset);
-    // Compare the live local E-11 socket at spawn time,
+    // Compare the live local weapon socket at spawn time,
     // not the later sample taken when the logger drains its batch.
-    const bool flash=event.caller==0x187f556 && !strcmp(event.asset,"FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red");
-    const bool bolt=event.caller==0x19c4339 && !strcmp(event.asset,"FX/Weapons/BlasterBolts/FX_BlasterBolt_Rifle_Red");
+    const bool flash=event.caller==0x187f556 && BlasterFlash(event.asset);
+    const bool bolt=event.caller==0x19c4339 && (BlasterColor(event.asset,false)>=0 ||
+        (boreProfile==25308 && !strcmp(event.asset,"FX/Weapons/Trails/FX_Weapon_Trails_NT242")));
     if((flash||bolt) && ValidRigid(event.pose) && (!desktop || (GetAsyncKeyState(VK_LBUTTON)&0x8000))){
         Matrix4 model{},socket{};
         uintptr_t owner{},equipped{};
@@ -803,7 +813,11 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
             const auto local=ComposeRigid(InverseRigid(socket),event.pose);
             const auto& o=local.o;
             const float limit=flash?.015f:.065f;
-            event.eligible=local.z.y<-.97f && o.x*o.x+o.y*o.y+o.z*o.z<limit*limit;
+            event.eligible=flash?FlashSocketMatch(local):
+                local.z.y<-.97f && o.x*o.x+o.y*o.y+o.z*o.z<limit*limit;
+            if(flash && PositionError(socket.o,event.pose.o)<.25f){
+                event.flashLocal=o;event.flashLocal.w=local.z.y;event.measuredFlash=true;
+            }
             if(event.eligible){
                 Matrix4 motion{};
                 Vec4 delta{};
@@ -815,6 +829,7 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
                 }else{
                     WeaponPlacement placement{};
                     if(grip.weapon!=equipped||!PlaceWeapon(grip.world,model,socket,placement))return;
+
                     // Freeze this rigid mapping at firing time. Subsequent hand
                     // movement must not steer a bolt already in flight.
                     motion=ComposeRigid(placement.muzzle,InverseRigid(socket));
@@ -831,9 +846,18 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
                     if(desktop)spawn.o=OffsetEffect(spawn.o,delta);
                     else spawn=ComposeRigid(motion,event.pose);
                     if(!desktop && flash){
-                        spawn.o=EffectPoint(motion,socket.o);
+                        const float extension=FlashExtension(boreProfile.load(),o.z);
+                        spawn.o=EffectPoint(motion,EffectPoint(socket,{0,0,extension,1}));
                         gripToFlash=ComposeRigid(InverseRigid(grip.world),spawn);
                         AdvanceFlash(grip,gripToFlash,spawn.o);
+                        {
+                            std::lock_guard guard(gripLock);
+                            colorSample={equipped,event.time};
+                            flashOrigin=spawn.o;
+                            flashExtension=extension;
+                            clusterFlash=strstr(event.asset,"ClusterShot_Muzz")!=nullptr;
+                            trailColor=(std::max)(0,BlasterColor(event.asset,true));
+                        }
                         if(flashSelection.enabled())pendingFlash={ctx.rcx,ctx.rdx,event.time};
                     }
                     target=spawn.o;
@@ -868,16 +892,35 @@ bool BF2Service::VentPose(uintptr_t weapon,const Matrix4& grip,Matrix4& source,M
     target=placement.muzzle;
     return ValidRigid(target)&&PositionError(source.o,target.o)<16.f;
 }
-bool BF2Service::FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target){
+bool BF2Service::FlashTarget(uintptr_t weapon,Vec4 origin,Vec4& target,Vec4& spawn,const Vec4* ahead,Vec4* clusterTip,bool measured,bool ring,unsigned* mode){
     std::lock_guard lock(Runtime::mutex);
     if(!HasCurrentHudProjection()||!ValidRigid(hudEye))return false;
     std::lock_guard guard(gripLock);
-    if(!weapon||weapon!=lastShot.weapon||GetTickCount64()-lastShot.time>95)return false;
+    const auto now=GetTickCount64();
+    const bool standalone=ring && clusterFlash && boreProfile.load()==23106;
+    const auto limit=standalone?220u:120u;
+    if(!weapon||weapon!=lastShot.weapon||weapon!=colorSample.weapon||
+       now-lastShot.time>limit||now-colorSample.time>limit)return false;
+    if(mode)*mode=clusterFlash && boreProfile.load()==23106?3u:0u;
+    spawn=flashOrigin;
+    const auto basePoint=origin;
+    if(ahead && flashExtension!=0 && !measured){
+        const float scale=flashExtension/.20f;
+        origin.x+=(ahead->x-origin.x)*scale;
+        origin.y+=(ahead->y-origin.y)*scale;
+        origin.z+=(ahead->z-origin.z)*scale;
+    }
     target=EffectPoint(hudEye,origin);
+    if(clusterTip && ahead){
+        *clusterTip=EffectPoint(hudEye,{origin.x+(ahead->x-basePoint.x),origin.y+(ahead->y-basePoint.y),
+            origin.z+(ahead->z-basePoint.z),1});
+        clusterTip->w=clusterFlash?1.f:0.f;
+    }
     return true;
 }
-bool BF2Service::ShotVisible(uintptr_t weapon){
+bool BF2Service::ShotVisible(uintptr_t weapon,int& color){
     std::lock_guard guard(gripLock);
+    color=(colorSample.weapon==weapon && GetTickCount64()-colorSample.time<250)?trailColor:0;
     return weapon && weapon==lastShot.weapon && GetTickCount64()-lastShot.time<=55;
 }
 // Predict the upcoming eye using the last native camera. Never commit
@@ -1015,6 +1058,25 @@ void BF2Service::ReportEffects(const std::filesystem::path& folder) {
         std::ifstream bore(folder/L"BoreHeightMm.txt");
         if((bore>>mm)&&mm>=-60&&mm<=60&&!(bore>>extra)&&boreMm.exchange(mm)!=mm)
             Logging::Log(std::format("[AIM] vertical bore offset={} mm",mm));
+        const unsigned profile=boreProfile.load();
+        char residue{};int height{},length{};
+        std::ifstream trim(folder/("Bore-"+std::to_string(profile)+".txt"));
+        uint64_t setting{};
+        if(profile && (trim>>height>>length) && !(trim>>residue) &&
+           height>=-60 && height<=60 && length>=-150 && length<=400)
+            setting=PackBore(profile,height,length);
+        if(boreTrim.exchange(setting)!=setting)
+            Logging::Log(std::format("[BORE] profile={} trim={} height={} length={}",profile,setting!=0,height,length));
+        if(auto speed=observedSpeed.exchange(0))
+        {
+            Matrix4 model{},socket{};uintptr_t weapon{};
+            if(WeaponPoses(model,socket,weapon)&&ValidRigid(model)&&ValidRigid(socket)){
+                const auto local=ComposeRigid(InverseRigid(model),socket);
+                Logging::Log(std::format("[BORE] profile={} xyz_mm={:.1f},{:.1f},{:.1f} axis={:.4f},{:.4f},{:.4f}",
+                    profile,1000*local.o.x,1000*local.o.y,1000*local.o.z,local.z.x,local.z.y,local.z.z));
+            }
+            Logging::Log(std::format("[BOLT] speed={} rejected={}",speed,rejectedVelocity.exchange(0)));
+        }
         if(auto calls=initCalls.exchange(0))
             Logging::Log(std::format("[AIM] init={} nearby={} owned={} redirected={} baseline={}",
                 calls,nearbyShots.exchange(0),ownedShots.exchange(0),aimedShots.exchange(0),baselineShots.exchange(0)));
@@ -1083,6 +1145,9 @@ void BF2Service::ReportEffects(const std::filesystem::path& folder) {
     unsigned nearby=0;
     for(unsigned j=0;j<count;++j) {
         const auto& e=ready->events[j];
+        if(e.measuredFlash)
+            Logging::Log(std::format("[FLASH_LOCAL] {} xyz_mm={:.1f},{:.1f},{:.1f} axis={:.3f} accepted={}",
+                static_cast<const char*>(e.asset),e.flashLocal.x*1000,e.flashLocal.y*1000,e.flashLocal.z*1000,e.flashLocal.w,e.eligible));
         if(e.projectile)Logging::Log(std::format("[FX_RAY] parts={} speed={:.2f} start_error={:.3f} native_dot={:.3f} tracked_dot={:.3f}",
             e.parts,e.speed,e.startError,e.nativeDot,e.trackedDot));
         const auto& o=e.pose.o;
