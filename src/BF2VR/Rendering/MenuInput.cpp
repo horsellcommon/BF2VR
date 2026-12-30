@@ -41,7 +41,7 @@ class QuestKey {
     std::chrono::steady_clock::time_point release{};
     void Set(bool down) {
         INPUT event{};
-        event.type=INPUT_KEYBOARD;
+        event.type=INPUT_KEYBOARD;event.ki.dwExtraInfo=MenuInput::questTag;
         event.ki.wScan=static_cast<WORD>(MapVirtualKeyW(key,MAPVK_VK_TO_VSC));
         if(!event.ki.wScan)return;
         event.ki.dwFlags=KEYEVENTF_SCANCODE|(down?0:KEYEVENTF_KEYUP);
@@ -117,7 +117,7 @@ void UpdateQuestGameplay(bool active) {
     SetQuestAim(input.aim);
     const bool fire=input.fire;
     if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
-        INPUT event{};event.type=INPUT_MOUSE;
+        INPUT event{};event.type=INPUT_MOUSE;event.mi.dwExtraInfo=MenuInput::questTag;
         event.mi.dwFlags=fire?MOUSEEVENTF_LEFTDOWN:MOUSEEVENTF_LEFTUP;
         if(SendInput(1,&event,sizeof(event))==1){
             firing=fire;
@@ -134,7 +134,7 @@ void UpdateQuestGameplay(bool active) {
 void SetQuestAim(bool aim) {
     if(aim==aimDown)return;
     INPUT event{};
-    event.type=INPUT_MOUSE;
+    event.type=INPUT_MOUSE;event.mi.dwExtraInfo=MenuInput::questTag;
     event.mi.dwFlags=aim?MOUSEEVENTF_RIGHTDOWN:MOUSEEVENTF_RIGHTUP;
     const bool sent=SendInput(1,&event,sizeof(event))==1;
     if(sent)aimDown=aim;
@@ -181,6 +181,22 @@ BOOL WINAPI CursorPosition(LPPOINT point) {
 }
 LRESULT CALLBACK WindowProcedure(HWND h,UINT message,WPARAM w,LPARAM l) {
     if(h==window && VrOptions::Key(message,w,l))return 0;
+    // Observe physical deltas without consuming the game's raw input or
+    // mistaking cursor recentring and Quest SendInput for mouse movement.
+    if(h==window && message==WM_INPUT && GET_RAWINPUT_CODE_WPARAM(w)==RIM_INPUT) {
+        RAWINPUT raw{};
+        UINT bytes=sizeof(raw);
+        if(GetRawInputData(reinterpret_cast<HRAWINPUT>(l),RID_INPUT,&raw,&bytes,sizeof(RAWINPUTHEADER))!=UINT(-1)
+           && raw.header.hDevice && raw.header.dwType==RIM_TYPEMOUSE) {
+            const auto& m=raw.data.mouse;
+            if(m.ulExtraInformation!=MenuInput::questTag && (m.lLastX || m.lLastY || m.usButtonFlags))
+                MenuInput::desktopActivity=true;
+        }
+    }
+    if(h==window && GetMessageExtraInfo()!=MenuInput::questTag &&
+       (message==WM_LBUTTONDOWN || message==WM_RBUTTONDOWN || message==WM_MOUSEWHEEL ||
+        (message==WM_KEYDOWN && ((w>='A' && w<='Z') || w==VK_SPACE || (w>='0' && w<='9')))))
+        MenuInput::desktopActivity=true;
     bool client=false,screen=false;
     switch(message) {
     case WM_MOUSEMOVE:case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_LBUTTONDBLCLK:

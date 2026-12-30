@@ -126,7 +126,7 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         hr=device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&next);
         if(SUCCEEDED(hr))pixel=next;return hr;
     }
-    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,float aimX=8.f,float aimY=8.f,const float* shot=nullptr,float flash=1.f,int color=0) {
+    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,const float* shot=nullptr,float flash=1.f,int color=0) {
         if (!context || !output) return E_INVALIDARG;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
@@ -199,18 +199,6 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
             context->OMSetRenderTargets(0,nullptr,nullptr);
         }
         // Draw after history capture so repeated frames never retain old aim marks.
-        if(std::abs(aimX)<1.f && std::abs(aimY)<1.f) {
-            const LONG x=LONG(viewport.TopLeftX+(.5f+.5f*aimX)*viewport.Width);
-            const LONG y=LONG((.5f-.5f*aimY)*viewport.Height);
-            const LONG r=LONG(outputHeight/220)+2;
-            const LONG t=LONG(outputHeight/1500)+1;
-            const float black[]={0,0,0,1},green[]={0,1,0,1};
-            for(int border=1;border>=0;--border) {
-                const LONG a=r+border,b=t+border;
-                D3D11_RECT bars[]={{x-a,y-b,x+a,y+b},{x-b,y-a,x+b,y+a}};
-                context->ClearView(output,border?black:green,bars,2);
-            }
-        }
         context->SwapDeviceContextState(previous.Get(), nullptr);
 #ifdef BF2VR_DIAGNOSTICS
         gpuTimer.End(context.Get(), gpuSlot);

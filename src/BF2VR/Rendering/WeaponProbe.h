@@ -281,7 +281,7 @@ class WeaponProbe {
     Matrix4 motion{{1,0,0,0},{0,1,0,0},{0,0,1,0},{-.06f,0,0,1}};
     bool dirty=true,wasHidden=false;
     Ptr<ID3D11UnorderedAccessView> view;
-    unsigned draws=0,extraDraws=0,inspected=0;
+    unsigned draws=0,armDraws=0,extraDraws=0,inspected=0;
 public:
     static inline std::atomic<ULONGLONG> until{0};
     static inline std::atomic_bool requested=false,hideArms=false;
@@ -466,7 +466,7 @@ public:
     }
     void NextFrame(){
         GripProfiles::active=observed;
-        observed=-1;draws=extraDraws=inspected=0;
+        observed=-1;draws=armDraws=extraDraws=inspected=0;
     }
     HRESULT Initialize(ID3D11Device* device,ID3D11DeviceContext* immediate) {
         Ptr<ID3D11Device1> dev;
@@ -489,7 +489,11 @@ void CS(uint i:SV_GroupIndex) {
     bool localView=all(abs(v[37].xyz)<4.0) && v[6].z==0 && v[7].z==0 &&
         v[6].x>0 && v[7].y>0 && v[9].z==-1 && abs(v[13].w+v[4].w)>0.001 &&
         abs(dot(v[2].xyz,v[37].xyz)+v[2].w)<0.01;
-    if(localView && dx.w!=0) {
+    if(localView && dx.w==2) {
+        // Native pose after a square resize. Keep the game vertical FOV (including
+        // ADS), depth and animation. Correct only the cached horizontal aspect.
+        if(i==6 || i==10 || i==14)row*=v[7].y/v[6].x;
+    } else if(localView && dx.w!=0) {
         // Collapse clip-space X only in the private first-person draw.
         if(i==6 || i==10 || i==14)row=0;
     } else if(localView) {
@@ -589,12 +593,17 @@ void CS(uint i:SV_GroupIndex) {
         if(!CandidateLayout(stride,rt.Format))return false;
         return Submit(draw,false,true,0,true,desktop);
     }
+    template<class Draw> void NativeSquare(Draw&& draw,bool arm=false) {
+        if(!Submit(draw,false,false,0,false,false,true,arm))draw();
+    }
     template<class Draw> void Run(Draw&& draw,bool hide=false,bool model=false,unsigned barrel=0) {
         if(!Submit(draw,hide,model,barrel,false))draw();
     }
 private:
-    template<class Draw> bool Submit(Draw&& draw,bool hide,bool model,unsigned barrel,bool extra,bool desktop=false) {
-        if(!constant || (!extra && draws>=16))return false;
+    template<class Draw> bool Submit(Draw&& draw,bool hide,bool model,unsigned barrel,bool extra,bool desktop=false,
+                                     bool square=false,bool arm=false) {
+        auto& used=(hide || arm)?armDraws:draws;
+        if(!constant || (!extra && used>=16))return false;
         Ptr<ID3D11Buffer> source;UINT first=0,count=0;
         ctx->VSGetConstantBuffers1(2,1,&source,&first,&count);
         if(!source || count!=80)return false;
@@ -612,16 +621,16 @@ private:
                b.Format!=DXGI_FORMAT_UNKNOWN)return false;
         }
         if(barrel)barrelApplied.fetch_or(barrel);
-        if(extra)++extraDraws;else ++draws;
+        if(extra)++extraDraws;else ++used;
         Ptr<ID3DDeviceContextState> prev;
         ctx->SwapDeviceContextState(state.Get(),&prev);
         auto* cb=source.Get();auto* uav=view.Get();
-        if(dirty || hide!=wasHidden || model || motion.z.w!=0) {
+        if(square || dirty || hide!=wasHidden || model || motion.z.w!=0) {
             auto data=motion;
             motion.z.w=data.z.w=desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
-            data.x.w=hide?1.f:0.f;
+            data.x.w=square?2.f:hide?1.f:0.f;
             ctx->UpdateSubresource(params.Get(),0,nullptr,&data,0,0);
-            dirty=false;wasHidden=hide;
+            dirty=square;wasHidden=hide;
         }
         auto* transform=params.Get();ctx->CSSetConstantBuffers(1,1,&transform);
         ctx->CSSetShader(shader.Get(),nullptr,0);

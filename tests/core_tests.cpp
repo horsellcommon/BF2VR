@@ -1,3 +1,4 @@
+#include <WeaponInput.h>
 #include <QuestPointer.h>
 #include <QuestGamepad.h>
 #include <FrameCycle.h>
@@ -13,6 +14,20 @@
 void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 int main() {
     try {
+        {
+            BF2VR::WeaponInput input;
+            BF2VR::WeaponInput::Pose grip{0,0,0,0,0,0,1};
+            require(input.Update(0,false,false,&grip),"initial tracking");
+            require(!input.Update(100,true,false,&grip),"mouse takes control");
+            grip.x=.005f;grip.qw=-1;
+            require(!input.Update(500,false,false,&grip),"desk jitter ignored");
+            grip.x=.05f;
+            require(input.Update(600,false,false,&grip),"pickup");
+            require(input.Update(5000,false,false,&grip),"steady aim");
+            require(!input.Update(5100,true,false,nullptr),"missing grip");
+            require(!input.Update(5500,false,false,&grip),"reacquire resting grip");
+            require(input.Update(5600,false,true,&grip),"controller button");
+        }
 #ifdef BF2VR_DIAGNOSTICS
         {
             const auto wide=fromFOV(-1.26f,1.26f,.9163f,-.9163f);

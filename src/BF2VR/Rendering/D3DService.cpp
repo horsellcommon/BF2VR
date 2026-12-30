@@ -1,6 +1,7 @@
 #include <thread>
 #include <chrono>
 #include <QuestGamepad.h>
+#include <WeaponInput.h>
 #include <SquareSource.h>
 #include <VrOptions.h>
 #include <ActionsService.h>
@@ -171,6 +172,28 @@ WeaponRay barrelRay{};Matrix4 barrelGrip{};Vec2 barrelAim{};uintptr_t barrelWeap
 bool barrelValid=false,automaticCooling=false;
 uint64_t barrelRevision=0;
 int barrelEye=-1;
+bool AllowGameplayHudTransform();
+std::atomic_bool hideGameReticle=false;
+bool squareBackbuffer=false;
+bool ControllerOwnsWeapon(bool ready) {
+    static WeaponInput input;
+    using A=ActionsService;
+    const auto& hand=A::handLocations[1];
+    const auto& p=hand.pose.position;
+    const auto& q=hand.pose.orientation;
+    const WeaponInput::Pose pose{p.x,p.y,p.z,q.x,q.y,q.z,q.w};
+    constexpr auto flags=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    const bool valid=ready && OpenXRService::xrFocused && A::handValid[1] && (hand.locationFlags&flags)==flags;
+    const auto stick=[](const auto& a){return a.isActive && std::hypot(a.currentState.x,a.currentState.y)>.22f;};
+    const auto pressed=[](const auto& a){return a.isActive && a.currentState>.35f;};
+    bool controls=stick(A::walkValue)||stick(A::lookValue)||pressed(A::jumpValue)||pressed(A::crouchValue)
+        ||pressed(A::leftAbilityValue)||pressed(A::rightAbilityValue);
+    for(int i=0;i<2;++i)
+        controls=controls||pressed(A::triggerValue[i])||pressed(A::gripValue[i])||pressed(A::stickClick[i]);
+    const bool desktop=MenuInput::desktopActivity.exchange(false) && GetForegroundWindow()==D3DService::gameWindow
+        && !VrOptions::IsVisible() && AllowGameplayHudTransform();
+    return input.Update(GetTickCount64(),desktop,controls,valid?&pose:nullptr);
+}
 void UpdateWeaponMotion(bool ready) {
     if(GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState('R')&0x8000))
         ventUntil=GetTickCount64()+1400;
@@ -178,7 +201,7 @@ void UpdateWeaponMotion(bool ready) {
     const bool wasTracking=WeaponProbe::tracking;
     WeaponProbe::tracking=false;
     if(!WeaponProbe::requested)weaponMotion.calibrated=false;
-    else if(ready && OpenXRService::xrFocused && OpenXRService::poseTracked &&
+    else if(ControllerOwnsWeapon(ready) && OpenXRService::xrFocused && OpenXRService::poseTracked &&
             ActionsService::handValid[1]) {
         const auto& location=ActionsService::handLocations[1];
         constexpr auto tracked=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
@@ -218,6 +241,7 @@ void UpdateWeaponMotion(bool ready) {
             Logging::Log(std::format("[BOLT] weapon profile={}",GripProfiles::ids[active]));
         }
     }
+    hideGameReticle=barrelValid;
     automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
     BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
     if(!WeaponProbe::tracking)weaponMotion.calibrated=false;
@@ -423,7 +447,11 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
         }
     }
     if(worldLayer && Runtime::hudMarkerReprojection && !uiFrameReproject && !Runtime::desktopAuditOnly) {draw();return;}
-    const bool aimLayer=uiFrameAimValid && aimCandidate;
+    bool suppressAim=false;
+#ifdef BF2VR_DIAGNOSTICS
+    suppressAim=hideGameReticle.load();
+#endif
+    const bool aimLayer=(suppressAim || uiFrameAimValid) && aimCandidate;
     if(!original || !vertex || (stride!=32 && stride!=40 && stride!=56) || count<5 || count>64 || (!worldLayer && !aimLayer)) {draw();return;}
     // Preserve the game's render pass for unsupported target layouts.
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth;
@@ -465,7 +493,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
         p.indexBits=indexFormat==DXGI_FORMAT_R16_UINT?16:32;p.indexOffset=indexOffset+start*(p.indexBits/8);
     } else p.baseVertex=static_cast<int>(start);
     p.worldEnabled=worldLayer?1.f:0.f;p.aimEnabled=aimLayer?1.f:0.f;
-    p.aimX=uiFrameAim.x;p.aimY=uiFrameAim.y;
+    p.aimX=suppressAim?8.f:uiFrameAim.x;p.aimY=suppressAim?8.f:uiFrameAim.y;
     if(worldLayer && uiFrameReproject) {
         p.worldReproject=1;memcpy(p.worldX,uiFrameMapping,16);memcpy(p.worldY,uiFrameMapping+4,16);memcpy(p.worldW,uiFrameMapping+8,16);
     }
@@ -553,6 +581,31 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
        instances==1 && base==0 && first==0 && visibilityProbe.Hide(context,count,start))return;
     const bool preview=Runtime::desktopAuditOnly && WeaponProbe::until.load()!=0 &&
                        GetTickCount64()<WeaponProbe::until.load();
+    // Resolve known arms before weapon sections or optional accessory probes.
+    // Both indexed paths occur in first-person passes. The shader verifies the
+    // local camera so third-person and other soldiers keep their normal meshes.
+    const bool tracked=WeaponProbe::tracking;
+    const bool nativeSquare=!tracked && !Runtime::desktopAuditOnly && squareBackbuffer &&
+                            WeaponProbe::requested && Runtime::enabled;
+    if(context==D3DService::pContext && (kind==1 || kind==2) && instances==1 && !base && !first) {
+        const bool hide=tracked || (Runtime::desktopAuditOnly && WeaponProbe::hideArms);
+        if((hide || nativeSquare) && WeaponProbe::MatchesLayout(context,
+                WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
+            if(hide)weaponProbe.Run(original,true);
+            else weaponProbe.NativeSquare(original,true);
+            return;
+        }
+        if(nativeSquare) {
+            const auto* part=WeaponProbe::Weapon(count,start);
+            if(WeaponProbe::CapturedSection(context,count,start) ||
+               (part && WeaponProbe::MatchesLayout(context,part->stride,part->format)) ||
+               WeaponProbe::MatchesAttachment(context,count,start) ||
+               (count==960 && !start && WeaponProbe::MatchesLayout(context,44,DXGI_FORMAT_R10G10B10A2_UNORM))) {
+                weaponProbe.NativeSquare(original);
+                return;
+            }
+        }
+    }
     unsigned barrel=0;
     if(count==960 && context==D3DService::pContext && (kind==1 || kind==2) &&
        instances==1 && !base && !first && WeaponProbe::tracking &&
@@ -584,11 +637,6 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     }
     if(context==D3DService::pContext && (kind==2 || barrel) && instances==1 && !base && !first) {
         if(WeaponProbe::tracking && WeaponProbe::SpecialistCheck(context,count,start)) {
-            weaponProbe.Run(original,true);
-            return;
-        }
-        if(WeaponProbe::hideArms && WeaponProbe::MatchesLayout(context,
-                WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
             weaponProbe.Run(original,true);
             return;
         }
@@ -993,7 +1041,7 @@ void ApplyQuestLook(HWND window) {
         INPUT input{};
         input.type=INPUT_MOUSE;
         input.mi.dx=move.x;input.mi.dy=move.y;
-        input.mi.dwFlags=MOUSEEVENTF_MOVE;
+        input.mi.dwFlags=MOUSEEVENTF_MOVE;input.mi.dwExtraInfo=MenuInput::questTag;
         const bool sent=SendInput(1,&input,sizeof(input))==1;
         if(!mouseReported) {
             mouseReported=true;
@@ -1103,6 +1151,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     if (SUCCEEDED(hr)) hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
                     if (SUCCEEDED(hr)) {
                         D3D11_TEXTURE2D_DESC actual{}; backbuffer->GetDesc(&actual);
+                        squareBackbuffer=actual.Width && actual.Width==actual.Height;
                         squareSource.windowed=desc.Windowed!=FALSE;
                         if(squareSource.expected.load()) {
                             auto* current=DXRenderer::getScreen();
@@ -1132,25 +1181,17 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             }
                         }
 #endif
-                        Vec2 mark{8,8};
                         bool guardEligible=desc.BufferCount==3 && desc.SwapEffect==DXGI_SWAP_EFFECT_DISCARD;
 #ifdef BF2VR_DIAGNOSTICS
                         const bool current=barrelValid && WeaponProbe::tracking &&
                             barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye();
                         const bool gameplay=current && AllowGameplayHudTransform();
                         BF2Service::PublishEffectGrip(gameplay?barrelWeapon:0,barrelGrip);
-                        if(gameplay)mark=barrelAim;
-                        static unsigned total=0,valid=0,visible=0;
-                        ++total;valid+=current;visible+=std::abs(mark.x)<1 && std::abs(mark.y)<1;
-                        if(total==300) {
-                            Logging::Log(std::format("[BARREL] current={} visible={} of 300 NDC=({:.3f},{:.3f})",valid,visible,mark.x,mark.y));
-                            total=valid=visible=0;
-                        }
                         guardEligible=guardEligible && !OpenXRService::sourcePair && !Runtime::swapCapturedEyes;
 #endif
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
                             OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair,
-                            guardEligible ? OpenXRService::RenderEye() : -1,mark.x,mark.y,nullptr,0.f,0);
+                            guardEligible ? OpenXRService::RenderEye() : -1);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));

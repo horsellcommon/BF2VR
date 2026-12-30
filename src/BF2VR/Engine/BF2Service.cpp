@@ -948,6 +948,7 @@ void BF2Service::PrepareFlashGrip(uintptr_t weapon,const Matrix4& grip){
         next.dt=float(time-priorStamp)*1e-9f;
     }
     current=next;stamp=time;
+    if(!weapon)effectGrip={};
     flashGrip=next;
 }
 void BF2Service::PublishEffectGrip(uintptr_t weapon,const Matrix4& grip){

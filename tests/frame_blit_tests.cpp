@@ -483,16 +483,9 @@ int main() {
             const bool correct = row[4] == 0xff0000ff && row[27] == 0xff00ff00;
             context->Unmap(staging.Get(), 0);
             require(correct, "left/right pixels preserved while scaling and resizing source");
-            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,-.75f,.5f)), "aim overlay");
-            context->CopyResource(staging.Get(),output.Get());
-            require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)), "aim readback");
-            row=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+4*mapped.RowPitch);
-            const bool placed=row[4]==0xff00ff00 && row[10]==0xff0000ff;
-            context->Unmap(staging.Get(),0);
-            require(placed,"green mark at projected position");
 #ifdef BF2VR_DIAGNOSTICS
             const float shot[]={.03125f,-.0625f,.78125f,-.0625f};
-            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,8,8,shot)),"shot overlay");
+            require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,shot)),"shot overlay");
             context->CopyResource(staging.Get(),output.Get());
             require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)), "shot readback");
             row=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+8*mapped.RowPitch);
@@ -502,7 +495,7 @@ int main() {
             // Pixel (20,8) is 20 reference pixels above the tracer, outside its halo.
             const float offset[]={.28125f,-.099537f,.78125f,-.099537f};
             auto flashPixel=[&](float strength){
-                require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,8,8,offset,strength)),"flash pass");
+                require(SUCCEEDED(blitter.Copy(input.Get(),desc.Format,target.Get(),32,16,1,nullptr,false,-1,offset,strength)),"flash pass");
                 context->CopyResource(staging.Get(),output.Get());
                 require(SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)),"flash readback");
                 auto pixel=reinterpret_cast<const unsigned*>(static_cast<const char*>(mapped.pData)+8*mapped.RowPitch)[20];
@@ -769,6 +762,29 @@ int main() {
                 ComPtr<ID3D11Buffer> after;ctx->VSGetConstantBuffers1(2,1,&after,&first,&count);
                 require(after.Get()==native && first==0 && count==80,"camera restored");
             }
+            for(float aspect:{1.f,2.39f}) {
+                probe.NextFrame();
+                float rows[128][4]{};
+                rows[6][0]=rows[10][0]=rows[14][0]=1.92f/aspect;
+                rows[7][1]=1.92f;rows[9][2]=-1;rows[13][3]=-2;
+                rows[10][3]=.2f/aspect;rows[3][3]=-.3f;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                auto check=[&](bool hidden){
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data))
+                            && data.size()==1280,"private weapon camera after handoff");
+                    float out[80][4];memcpy(out,data.data(),sizeof(out));
+                    for(int i:{6,10,14})require(std::abs(out[i][0]-(hidden?0.f:1.92f))<.0001f,"square or hidden local mesh");
+                    require(out[3][3]==-.3f && out[7][1]==1.92f && out[13][3]==-2 &&
+                            std::abs(out[10][3]-(hidden?0.f:.2f))<.0001f,"preserve native pose and lens");
+                };
+                for(int n=0;n<16;++n)probe.NativeSquare([]{});
+                probe.Run([&]{check(true);},true);
+                probe.NativeSquare([&]{check(false);},true);
+                probe.Run([&]{check(true);},true);
+            }
+            probe.NextFrame();
             // An offset camera must project the grip to the same place in
             // absolute and camera-relative coordinates during a wrist pitch.
             for(bool preserve:{false,true}) for(float pitch:{-.6f,.6f}) {
