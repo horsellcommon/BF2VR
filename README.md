@@ -1,4 +1,4 @@
-# BF2VR Improved 0.4.1
+# BF2VR 0.5.0
 
 An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. *If you use this mod online then you risk a ban.*
 
@@ -6,11 +6,11 @@ An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade
 
 - Battlefront II with these settings: DirectX 12 off, TAA High, and Borderless window mode.
 
-- Steam overlay AND EA overlay disabled.
+- Steam overlay AND EA overlay disabled (Helps mitigate crashes).
 
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
-1. Extract `BF2VR-0.4.1-win64.zip` into a fresh folder. Keep all the extracted files together.
+1. Extract `BF2VR-0.5.0-win64.zip` into a fresh folder. Keep all the extracted files together.
 
 2. Start your OpenXR runtime and enter an offline match.
 
@@ -47,9 +47,9 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 ## Known issues
 
 - Objective and player markers may briefly drift during gameplay.
-- VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen.
+- VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen. A workaround for this atm is to switch back to mouse to interact with menus.
 - Title will sometimes crash when switching maps.
-- Firing latency is an issue, fixing once 6DOF is ready.
+- Some trigger latency is present at the moment which will be fixed in an upcoming version.
 
 ## Troubleshooting and removal
 
@@ -57,7 +57,7 @@ The local log is in `Documents/BF2VR/BF2VR.txt`. The loader injects a DLL into t
 
 ## Source and validation
 
-The corresponding source and pinned dependencies are in `BF2VR-0.4.1-source.zip`.
+The corresponding source and pinned dependencies are in `BF2VR-0.5.0-source.zip`.
 
 ## Credits
 
