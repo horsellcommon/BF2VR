@@ -1,5 +1,5 @@
 #pragma once
-#ifdef BF2VR_DIAGNOSTICS
+
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -14,6 +14,7 @@
 #include <DirectXMath.h>
 
 namespace BF2VR {
+#ifdef BF2VR_DIAGNOSTICS
 // Session-local desktop test. Never select a mesh by triangle count alone.
 struct VisibilityProbe {
     struct Part {
@@ -61,6 +62,7 @@ struct VisibilityProbe {
     }
 };
 inline VisibilityProbe visibilityProbe;
+#endif
 
 // Calibrate the grip relative to the centre of the head, then express the
 // same rigid motion about each eye so rotation does not change stereo spacing.
@@ -83,6 +85,13 @@ struct GripProfiles {
     static Trim Default(int i) {
         if(i<0 || i>=count)return {};
         switch(ids[i]) {
+        case 37932:return {0,-2,2};
+        case 3636:return {0,-3,2};
+        case 15348:return {0,-1,-1};
+        case 21666:return {0,-2,0};
+        case 25551:return {0,-2,2};
+        case 25833:return {0,3,0};
+        case 28020:return {0,-2,-1};
         case 35433:return {0,-1,-1};
         case 30393:return {0,-1,-2};
         case 14919:return {0,-2,4};
@@ -652,4 +661,3 @@ private:
     }
 };
 }
-#endif

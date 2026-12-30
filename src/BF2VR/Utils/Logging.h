@@ -21,12 +21,14 @@ class Logging {
  public:
     static void Log(const std::string& message, int code = -99);
 
+#ifdef BF2VR_DIAGNOSTICS
     static void MakeMinidump(EXCEPTION_POINTERS* e);
 
     static LONG WINAPI UnhandledHandler(EXCEPTION_POINTERS* e);
 
  private:
     static inline std::fstream logFile;
+#endif
 };
 }  // namespace BF2VR
 

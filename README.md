@@ -53,7 +53,7 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 
 ## Troubleshooting and removal
 
-The local log is in `Documents/BF2VR/BF2VR.txt`. The loader injects a DLL into the running game and security software may flag that behavior. Source is included for review. Treat logs and crash dumps as private before sharing them. To remove the mod, close the game and delete its extracted folder.
+The loader injects a DLL into the running game and security software may flag that behavior. Source is included for review. To remove the mod, close the game and delete its extracted folder.
 
 ## Source and validation
 

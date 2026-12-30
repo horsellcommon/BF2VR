@@ -506,8 +506,9 @@ int main() {
             require((bright&255u)>(dark&255u)+45 && flashPixel(0)==dark,"flash visible beyond trail and clears");
 #endif
         }
-#ifdef BF2VR_DIAGNOSTICS
+
         {
+#ifdef BF2VR_DIAGNOSTICS
             BF2VR::VisibilityProbe parts;
             std::istringstream selected("2 192 29010 1 2 3 28506 0 4 5 6");
             require(parts.Start(selected,100) && parts.Matches({28506,0,4,5,6},4099) &&
@@ -515,6 +516,7 @@ int main() {
                 !parts.Matches({192,29010,1,2,3},4100),"exact mesh identity and automatic expiry");
             std::istringstream incomplete("2 192 29010 1 2 3");
             require(!parts.Start(incomplete,200) && !parts.Matches({192,29010,1,2,3},201),"reject incomplete selection");
+#endif
             BF2VR::WeaponMotion tracking;
             Matrix4 head{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},delta{};
             auto grip=head;grip.o={.2f,-.15f,-.4f,1};
@@ -694,6 +696,7 @@ int main() {
             ComPtr<ID3D11Buffer> camera;require(SUCCEEDED(device->CreateBuffer(&b,nullptr,&camera)),"camera fixture");
             UINT first=0,count=80;auto* native=camera.Get();
             ctx->VSSetConstantBuffers1(2,1,&native,&first,&count);
+#ifdef BF2VR_DIAGNOSTICS
             {
                 using Audit=BF2VR::MarkerGeometryAudit;
                 const auto folder=std::filesystem::temp_directory_path()/("bf2vr-grip-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
@@ -739,6 +742,7 @@ int main() {
                 ctx->OMSetRenderTargets(0,nullptr,nullptr);ptr=nullptr;
                 ctx->IASetVertexBuffers(0,1,&ptr,&stride,&offset);ctx->IASetIndexBuffer(nullptr,DXGI_FORMAT_R16_UINT,0);
             }
+#endif
             for(float x:{0.f,158.f}) {
                 float rows[128][4]{};rows[2][0]=1;rows[2][3]=-x;rows[37][0]=x;
                 rows[6][0]=1.08f;rows[7][1]=1.92f;rows[9][2]=-1;rows[13][3]=x==0?-2.227f:-600.f;rows[10][0]=1.08f;
@@ -929,7 +933,7 @@ int main() {
             }
             native=nullptr;ctx->VSSetConstantBuffers(2,1,&native);
         }
-#endif
+
         // Synthetic triple-buffer sequence. Raw repeats must never contaminate the other eye.
         desc.Width=32;desc.Height=16;desc.BindFlags=0;
         ComPtr<ID3D11Texture2D> stereo;

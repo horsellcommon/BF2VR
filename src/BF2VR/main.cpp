@@ -18,7 +18,9 @@
 #include <OpenXRService.h>
 #include <ActionsService.h>
 #include <Runtime.h>
+#ifdef BF2VR_DIAGNOSTICS
 #include <CrashTrace.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -29,10 +31,13 @@
 #ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
-#include <WeaponProbe.h>
 #endif
+#include <WeaponRay.h>
+#include <WeaponProbe.h>
 namespace BF2VR {
+#ifdef BF2VR_DIAGNOSTICS
 LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = nullptr;
+#endif
 void ReadHorizontalScale(const std::filesystem::path& folder) {
     std::ifstream file(folder/L"HorizontalScale.txt");
     float value;char extra;
@@ -69,10 +74,14 @@ void Shutdown() {
         } else Logging::Log("[CORE] Desktop resize request failed");
         squareSource.exitSize=0;
     }
+#ifdef BF2VR_DIAGNOSTICS
     SetUnhandledExceptionFilter(previousFilter);
     CrashTrace::Stop();
+#endif
     Logging::Log("[CORE] Mod disabled. Restart the game before loading again. DLL retained for callback safety.");
+#ifdef BF2VR_DIAGNOSTICS
     FreeConsole();
+#endif
 }
 void ApplyHudScaleFile(const std::filesystem::path& folder) {
     std::ifstream file(folder/L"HudScale.txt");
@@ -92,12 +101,16 @@ DWORD WINAPI MainThread(void*) {
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         reinterpret_cast<LPCWSTR>(&MainThread), &pinned);
+#ifdef BF2VR_DIAGNOSTICS
     AllocConsole();
     FILE* stream = nullptr; freopen_s(&stream, "CONOUT$", "w", stdout);
     previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
+#endif
     Logging::Log("[CORE] BF2VR improved; offline Arcade only");
+#ifdef BF2VR_DIAGNOSTICS
     CrashTrace::Start();
-    Logging::Log("[CORE] BF2VR 0.4.1");
+#endif
+    Logging::Log("[CORE] BF2VR 0.5.0");
     Runtime::nativeSubmissionFov=true;
     Runtime::visualEnabled=false;
     wchar_t modulePath[32768]{};
@@ -117,15 +130,19 @@ DWORD WINAPI MainThread(void*) {
         Logging::Log("[CORE] Unsupported game image or camera signature. No hooks installed.");
         // Full shutdown touches the renderer, which has not been validated.
         Runtime::enabled=false;
+#ifdef BF2VR_DIAGNOSTICS
         SetUnhandledExceptionFilter(previousFilter);
         CrashTrace::Stop();
         FreeConsole();
+#endif
         return 1;
     }
 #ifdef BF2VR_DIAGNOSTICS
     // Install while callbacks are inert, before OpenXR and graphics initialization.
     if(GetFileAttributesW((folder/L"ObserveEffects.flag").c_str())!=INVALID_FILE_ATTRIBUTES)
-        BF2Service::StartEffectAudit();
+        BF2Service::StartWeaponEffects();
+#else
+    BF2Service::StartWeaponEffects();
 #endif
     if(Runtime::desktopAuditOnly) {
         Runtime::cameraEnabled=false;Runtime::visualEnabled=false;Runtime::poseEnabled=false;
@@ -153,6 +170,13 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     WeaponProbe::requested=!Runtime::desktopAuditOnly &&
         GetFileAttributesW((folder/L"EnableWeaponTracking.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     if(Runtime::desktopAuditOnly && GetFileAttributesW((folder/L"ObserveMarkerCamera.flag").c_str())!=INVALID_FILE_ATTRIBUTES)MarkerCameraAudit::Initialize();
+#else
+    WeaponMotion::requestedMode=WeaponMotion::Absolute|WeaponMotion::FixedPivot|WeaponMotion::PreserveOrigin|
+        WeaponMotion::ModelGrip|WeaponMotion::WorldProjection|WeaponMotion::ControllerOrientation;
+    WeaponMotion::pivotCm=WeaponMotion::Pack(0,-1,1);
+    boreMm=-5;
+    boreTrim=PackBore(35433,-10,0);
+    WeaponProbe::requested=true;
 #endif
     Runtime::enabled=true;
     Logging::Log("[CORE] Ready. END or StopMod.flag disables the mod. Full restart required to reload.");

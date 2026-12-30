@@ -71,7 +71,7 @@ int Inject(DWORD pid, const fs::path& dll) {
     DWORD result = 0;
     bool loaded = GetExitCodeThread(thread.value, &result) && result != 0;
     VirtualFreeEx(process.value, remote, 0, MEM_RELEASE);
-    if (!loaded) { std::cerr << "LoadLibraryW failed. Check DLL dependencies and Documents/BF2VR/BF2VR.txt.\n"; return 1; }
+    if (!loaded) { std::cerr << "LoadLibraryW failed. Check the DLL dependencies and Visual C++ runtime.\n"; return 1; }
     std::cout << "DLL loaded into PID " << pid << ". VR startup is reported in the console and log.\n";
     return 0;
 }

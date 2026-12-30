@@ -260,7 +260,7 @@ int main() {
                 BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_Pistol",true)==0 &&
                 BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_SniperRifle",true)==0 &&
                 BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_Unknown",true)<0,"Imperial flash variants");
-#ifdef BF2VR_DIAGNOSTICS
+
             BF2VR::boreProfile=35433;BF2VR::boreTrim=BF2VR::PackBore(35433,-10,30);
             BF2VR::WeaponRay trimmedRay{},stock{};
             require(BF2VR::MakeWeaponRay(aimCamera,aimCamera,tip,trimmedRay),"trimmed muzzle");
@@ -269,7 +269,7 @@ int main() {
                 std::abs(trimmedRay.origin.y-stock.origin.y+.010f)<1e-5f &&
                 std::abs(trimmedRay.origin.z-stock.origin.z+.030f)<1e-5f,"weapon trim isolation");
             BF2VR::boreTrim=0;BF2VR::boreProfile=0;
-#endif
+
             require(BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_ClusterShot_Muzz") &&
                 BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_DL18Mod") &&
                 !BF2VR::BlasterFlash("FX/Weapons/Tracer/FX_Tracer_ClusterShot") &&

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.26)
-project(BF2VRImproved VERSION 0.4.1 LANGUAGES C CXX)
+project(BF2VRImproved VERSION 0.5.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "BF2VR requires Windows, MSVC, and an x64 build")
 endif()

@@ -21,6 +21,9 @@
 #include <wrl/client.h>
 
 namespace BF2VR {
+#ifndef BF2VR_DIAGNOSTICS
+void Logging::Log(const std::string&, int) {}
+#else
 void Logging::Log(const std::string& message, int code) {
     static std::mutex mutex;
     std::lock_guard lock(mutex);
@@ -112,4 +115,5 @@ LONG WINAPI Logging::UnhandledHandler(EXCEPTION_POINTERS* e) {
     MakeMinidump(e);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 }  // namespace BF2VR

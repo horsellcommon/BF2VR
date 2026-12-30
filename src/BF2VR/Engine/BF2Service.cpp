@@ -364,29 +364,37 @@ bool BF2Service::WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped)
     return LocalWeaponPoses(model,muzzle,owner,equipped);
 }
 
-#ifdef BF2VR_DIAGNOSTICS
+
 namespace {
 struct EffectGrip { uintptr_t weapon{}; Matrix4 world{}; ULONGLONG at{}; Matrix4 previous{}; float dt{}; };
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> advancedFlash{};
 void AdvanceFlash(const EffectGrip& grip,const Matrix4& local,Vec4& origin){
     if(!(GetAsyncKeyState(VK_F3)&0x8000))return;
     constexpr float lead=.032f;
     if(LeadFlash(grip.previous,local,grip.dt,lead,origin))++advancedFlash;
 }
+#endif
 EffectGrip effectGrip{},flashGrip{};
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> earlyFlash{};
+#endif
 EffectGrip FlashPoseLocked(){
     if(effectGrip.weapon && flashGrip.weapon==effectGrip.weapon &&
        GetTickCount64()-flashGrip.at<=50){
+#ifdef BF2VR_DIAGNOSTICS
         ++earlyFlash;
+#endif
         return flashGrip;
     }
     return effectGrip;
 }
 std::mutex gripLock;
 std::atomic<bool> aimReady{},vrFxReady{};
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> previewMode{3};
 std::atomic<bool> auditOtherEffects{};
+#endif
 SafetyHookMid visualSpawnHook;
 struct VisualEvent {
     char asset[144]{};
@@ -399,6 +407,7 @@ struct VisualEvent {
     Vec4 flashLocal{};bool measuredFlash{};
     float speed{},startError{},nativeDot{},trackedDot{};
 };
+#ifdef BF2VR_DIAGNOSTICS
 constexpr unsigned visualCapacity=2048;
 struct VisualBatch {
     VisualEvent events[visualCapacity]{};
@@ -414,6 +423,7 @@ bool CoolingAsset(std::string_view path) {
             [](unsigned char a,unsigned char b){return std::tolower(a)==b;})!=path.end())return true;
     return false;
 }
+#endif
 // Compare the requested position against the queued effect immediately
 // before dispatch. Match once by asset and position, with a short lifetime.
 SafetyHookMid dispatchProbe[2];
@@ -428,16 +438,21 @@ struct DispatchSample {
     uintptr_t weapon{};
     Matrix4 gripToFlash{};
 };
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> flashFollow{},flashFallback{};
+#endif
 std::mutex dispatchLock;
 DispatchSample pending[64]{};
 unsigned pendingIndex{};
+#ifdef BF2VR_DIAGNOSTICS
 struct DispatchCounts { unsigned seen{},baseline{},shifted{},original{},other{},secondary{},separate{}; };
 DispatchCounts dispatchCounts[2]{};
+#endif
 float PositionError(Vec4 a,Vec4 b){
     const float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
     return x*x+y*y+z*z;
 }
+#ifdef BF2VR_DIAGNOSTICS
 SafetyHookMid comparisonHook;
 void CompareFlash(safetyhook::Context& ctx){
     if(!Runtime::enabled||!aimReady||!ctx.rdx||ctx.rbp<0x60)return;
@@ -466,6 +481,7 @@ void CompareFlash(safetyhook::Context& ctx){
         ctx.rip=GameAddress(0x14187f5aa);
     }
 }
+#endif
 SafetyHookMid rifleInit,flashSelection;
 std::atomic<unsigned> replacedFlash{},originalFlash{};
 // Match the stack-local descriptor already placed at the tracked socket.
@@ -486,8 +502,10 @@ void FreeFlash(safetyhook::Context& ctx){
     static_assert(sizeof(ctx.xmm13)==16);
     memcpy(reinterpret_cast<void*>(ctx.rbp+0x240),&ctx.xmm13,16);
     ctx.rip=GameAddress(0x14187f57e);
+#ifdef BF2VR_DIAGNOSTICS
     ++FlashTrace::flashes;
     ++replacedFlash;
+#endif
 }
 struct ShotSample { uintptr_t weapon{}; ULONGLONG time{}; };
 ShotSample lastShot{},colorSample{};
@@ -495,12 +513,18 @@ Vec4 flashOrigin{};
 bool clusterFlash{};
 float flashExtension{};
 int trailColor{};
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> observedSpeed{},rejectedVelocity{};
+#endif
 CoolingWindow coolingWindow{};
+#ifdef BF2VR_DIAGNOSTICS
 std::atomic<unsigned> nearbyShots{},ownedShots{},aimedShots{},baselineShots{},initCalls{};
+#endif
 void AimRifle(safetyhook::Context& ctx){
     if(!Runtime::enabled||!aimReady||Runtime::desktopAuditOnly)return;
+#ifdef BF2VR_DIAGNOSTICS
     ++initCalls;
+#endif
     EffectGrip grip{};
     {
         std::unique_lock lock(gripLock,std::try_to_lock);
@@ -520,24 +544,32 @@ void AimRifle(safetyhook::Context& ctx){
     uintptr_t soldier{},weapon{},player{},shooter{};
     if(!LocalWeaponPoses(model,socket,soldier,weapon,&player)||weapon!=grip.weapon||
        !(PositionError(tip,socket.o)<.065f*.065f))return;
+#ifdef BF2VR_DIAGNOSTICS
     ++nearbyShots;
+#endif
     memcpy(&shooter,reinterpret_cast<void*>(ctx.rbx),sizeof(shooter));
     if(shooter!=player && shooter!=soldier)return;
+#ifdef BF2VR_DIAGNOSTICS
     ++ownedShots;
     if(auto sent=fireSent.exchange(0)){
         const auto elapsed=GetTickCount64()-sent;
         if(elapsed<2000)firstShotMs=elapsed+1;
     }
+#endif
     DWORD pid{};
     GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     if(pid!=GetCurrentProcessId()||!(PositionError(start,tip)<4.f))return;
     WeaponPlacement placement{};
     Vec4 next{};
+#ifdef BF2VR_DIAGNOSTICS
     const float speed=std::sqrt(velocity.x*velocity.x+velocity.y*velocity.y+velocity.z*velocity.z);
     if(speed>=0 && speed<100000)observedSpeed=unsigned(speed+.5f);
+#endif
     if(!PlaceWeapon(grip.world,model,socket,placement)||
-       !RedirectRifle(socket,placement.muzzle,velocity,next)){++rejectedVelocity;return;}
+       !RedirectRifle(socket,placement.muzzle,velocity,next))return;
+#ifdef BF2VR_DIAGNOSTICS
     if(GetAsyncKeyState(VK_F6)&0x8000){++baselineShots;return;}
+#endif
     const auto& o=placement.muzzle.o;
     if(!(PositionError(o,tip)<16.f))return;
     start={o.x,o.y,o.z,start.w};
@@ -550,21 +582,26 @@ void AimRifle(safetyhook::Context& ctx){
         lastShot={weapon,GetTickCount64()};
         coolingWindow.Shot(weapon,lastShot.time);
     }
+#ifdef BF2VR_DIAGNOSTICS
     ++FlashTrace::shots;
     ++aimedShots;
+#endif
 }
 // Queue processing and its nested emitter calls are synchronous on the
 // same worker. Require the exact packet and expire it on constructor return.
 SafetyHookMid emitterProbe,createdProbe;
 struct ActiveEffect { uintptr_t packet{}; DispatchSample sample{}; };
 thread_local ActiveEffect activeEffect{};
+#ifdef BF2VR_DIAGNOSTICS
 struct EffectResult {
     unsigned created{},empty{},attached{},emitters{},native{},shifted{},other{},components{},paramUpdates{},poseUpdates{};
 };
 EffectResult results[2][2]{};
+#endif
 template<class T> bool ReadFx(uintptr_t address,T& value){
     return address && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),&value,sizeof(value),nullptr);
 }
+#ifdef BF2VR_DIAGNOSTICS
 void ObserveEmitter(safetyhook::Context& ctx){
     if(!Runtime::enabled||!activeEffect.packet||ctx.r15!=activeEffect.packet||
        ctx.r8+0x10!=ctx.rbp)return;
@@ -578,20 +615,25 @@ void ObserveEmitter(safetyhook::Context& ctx){
     else if(PositionError(position,sample.requested)<.0001f)++c.shifted;
     else ++c.other;
 }
+#endif
 // Observe the shared effect update inputs before per-component dispatch.
 SafetyHookMid particlePoseProbe,particleParamProbe;
 struct ParticleLink { uintptr_t object{},handle{}; DispatchSample shot{}; };
 ParticleLink particleLinks[128]{};
 unsigned nextParticle{};
+#ifdef BF2VR_DIAGNOSTICS
 struct HandlerRecord {uintptr_t pose{},params{};unsigned count{};};
 HandlerRecord handlers[16]{};
 struct ParticleStats { unsigned linked{},pose{},combined{},parameters{},nearNative{},nearShift{},other{},missing{}; };
 ParticleStats particleStats[2][2]{};
+#endif
 void TrackParticle(uintptr_t object,uintptr_t handle,const DispatchSample& shot){
     std::lock_guard guard(dispatchLock);
     for(auto& item:particleLinks)if(item.object==object)item={};
     particleLinks[nextParticle++%128]={object,handle,shot};
+#ifdef BF2VR_DIAGNOSTICS
     ++particleStats[shot.flash][shot.shifted].linked;
+#endif
 }
 void CheckParticle(safetyhook::Context& ctx,bool pose){
     if(!Runtime::enabled)return;
@@ -625,15 +667,20 @@ void CheckParticle(safetyhook::Context& ctx,bool pose){
                 if(shot.weapon && latest.weapon==shot.weapon && latest.at>=shot.time &&
                    GetTickCount64()-latest.at<=80 && now-shot.time<=120 &&
                    FollowFlash(latest.world,shot.gripToFlash,moved)){
+#ifdef BF2VR_DIAGNOSTICS
                     AdvanceFlash(latest,shot.gripToFlash,moved.o);
                     ++flashFollow;
+#endif
                 }
+#ifdef BF2VR_DIAGNOSTICS
                 else ++flashFallback;
+#endif
             }
             else moved=ComposeRigid(shot.motion,moved);
             ctx.r8=reinterpret_cast<uintptr_t>(&moved);
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     Vec4 value{};
     bool found=false,combined=false;
     if(pose){
@@ -667,7 +714,9 @@ void CheckParticle(safetyhook::Context& ctx,bool pose){
     else if(PositionError(value,shot.native)<.0225f)++stats.nearNative;
     else if(PositionError(value,shot.requested)<.0225f)++stats.nearShift;
     else ++stats.other;
+#endif
 }
+#ifdef BF2VR_DIAGNOSTICS
 SafetyHookMid componentParams;
 std::atomic<unsigned> movedParams{};
 void OffsetParameters(safetyhook::Context& ctx){
@@ -705,17 +754,22 @@ void OffsetParameters(safetyhook::Context& ctx){
     }
     if(changed){ctx.rdx=reinterpret_cast<uintptr_t>(copy);++movedParams;}
 }
-void ParticlePose(safetyhook::Context& ctx){CheckParticle(ctx,true);}
 void ParticleParameters(safetyhook::Context& ctx){CheckParticle(ctx,false);}
+#endif
+void ParticlePose(safetyhook::Context& ctx){CheckParticle(ctx,true);}
 void ObserveCreated(safetyhook::Context& ctx){
     if(!activeEffect.packet||activeEffect.packet!=ctx.rdi)return;
     auto sample=activeEffect.sample;
     activeEffect={};
     if(!Runtime::enabled)return;
+    unsigned count{};
+#ifdef BF2VR_DIAGNOSTICS
     uintptr_t attachment{};
-    unsigned count{},pose{},parameters{};
+    unsigned pose{},parameters{};
+#endif
     if(ctx.r12 && ReadFx(ctx.r12+0x3c,count) && count<=128){
         TrackParticle(ctx.r12,ctx.r14,sample);
+#ifdef BF2VR_DIAGNOSTICS
         ReadFx(ctx.r12+0x30,attachment);
         const auto noop=GameAddress(0x14016d9c0);
         for(unsigned i=0;i<count;++i){
@@ -737,6 +791,9 @@ void ObserveCreated(safetyhook::Context& ctx){
     if(ctx.r12)++c.created;else ++c.empty;
     if(attachment)++c.attached;
     c.components+=count;c.poseUpdates+=pose;c.paramUpdates+=parameters;
+#else
+    }
+#endif
 }
 void ObserveDispatch(safetyhook::Context& ctx){
     const auto packetAddress=ctx.rdx;
@@ -757,6 +814,7 @@ void ObserveDispatch(safetyhook::Context& ctx){
         if(d<error){error=d;best=&sample;}
     }
     if(!best)return;
+#ifdef BF2VR_DIAGNOSTICS
     auto& c=dispatchCounts[best->flash?0:1];
     ++c.seen;
     if(!best->shifted)++c.baseline;
@@ -767,6 +825,7 @@ void ObserveDispatch(safetyhook::Context& ctx){
         if(PositionError(packet.secondary,best->requested)<.0001f)++c.secondary;
         if(PositionError(packet.secondary,packet.origin)>.0001f)++c.separate;
     }
+#endif
     activeEffect={packetAddress,*best};
     best->asset=0;
 }
@@ -780,13 +839,19 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
         if(!lock||!effectGrip.weapon||GetTickCount64()-effectGrip.at>80)return;
         grip=FlashPoseLocked();
     }
+#ifdef BF2VR_DIAGNOSTICS
     ++visualCalls;
+#endif
     auto copy=[](uintptr_t src,auto& dst) {
         return src && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(src),&dst,sizeof(dst),nullptr);
     };
     VisualEvent event{};
     uintptr_t name{};
-    if(!desktop && !auditOtherEffects.load()){
+    if(!desktop
+#ifdef BF2VR_DIAGNOSTICS
+        && !auditOtherEffects.load()
+#endif
+    ){
         uintptr_t caller{};
         if(!copy(ctx.rsp,caller)||(caller!=GameAddress(0x14187f556)&&caller!=GameAddress(0x1419c4339)))return;
     }
@@ -798,7 +863,9 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
     if(event.caller<base || event.caller-base>=0x2c00000)return;
     event.caller-=base;
     event.time=GetTickCount64();
+#ifdef BF2VR_DIAGNOSTICS
     event.cooling=CoolingAsset(event.asset);
+#endif
     // Compare the live local weapon socket at spawn time,
     // not the later sample taken when the logger drains its batch.
     const bool flash=event.caller==0x187f556 && BlasterFlash(event.asset);
@@ -815,18 +882,23 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
             const float limit=flash?.015f:.065f;
             event.eligible=flash?FlashSocketMatch(local):
                 local.z.y<-.97f && o.x*o.x+o.y*o.y+o.z*o.z<limit*limit;
+#ifdef BF2VR_DIAGNOSTICS
             if(flash && PositionError(socket.o,event.pose.o)<.25f){
                 event.flashLocal=o;event.flashLocal.w=local.z.y;event.measuredFlash=true;
             }
+#endif
             if(event.eligible){
                 Matrix4 motion{};
                 Vec4 delta{};
                 auto target=event.pose.o;
                 Matrix4 gripToFlash{};
+#ifdef BF2VR_DIAGNOSTICS
                 if(desktop){
                     event.shifted=(GetAsyncKeyState(flash?VK_F5:VK_F6)&0x8000)!=0;
                     if(event.shifted)delta={.45f*socket.x.x,.45f*socket.x.y,.45f*socket.x.z,0};
-                }else{
+                }else
+#endif
+                {
                     WeaponPlacement placement{};
                     if(grip.weapon!=equipped||!PlaceWeapon(grip.world,model,socket,placement))return;
 
@@ -836,9 +908,14 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
                     if(!ValidRigid(motion)||PositionError(socket.o,placement.muzzle.o)>16.f)return;
                     // Projectile already carries its final trajectory. The flash is
                     // spawned separately from the original animation socket.
+#ifdef BF2VR_DIAGNOSTICS
                     event.shifted=flash && flashSelection.enabled() && aimReady && TrackShotEffect(previewMode.load(),true)
                         && !((GetAsyncKeyState(VK_F5)|GetAsyncKeyState(VK_F6))&0x8000);
                     if(flash && !event.shifted)++originalFlash;
+#else
+                    event.shifted=flash && flashSelection.enabled() && aimReady;
+                    if(!event.shifted)return;
+#endif
                 }
                 if(event.shifted && (event.parts&1)){
                     alignas(16) static thread_local Matrix4 spawn{};
@@ -849,7 +926,9 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
                         const float extension=FlashExtension(boreProfile.load(),o.z);
                         spawn.o=EffectPoint(motion,EffectPoint(socket,{0,0,extension,1}));
                         gripToFlash=ComposeRigid(InverseRigid(grip.world),spawn);
+#ifdef BF2VR_DIAGNOSTICS
                         AdvanceFlash(grip,gripToFlash,spawn.o);
+#endif
                         {
                             std::lock_guard guard(gripLock);
                             colorSample={equipped,event.time};
@@ -868,6 +947,7 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
             }
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     const uintptr_t values[]={ctx.rsi,ctx.rdi,ctx.rbx,ctx.r12,ctx.r13,ctx.r14,ctx.r15,ctx.r8};
     std::copy_n(values,8,event.registers);
     // Only swap buffer indices under this lock. No logging or game reads inside.
@@ -875,6 +955,7 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
     auto& dest=visualBuffers[writing];
     if(dest.count>=(event.cooling?visualCapacity:visualCapacity-128)){++visualDropped;return;}
     dest.events[dest.count++]=event;
+#endif
 }
 }
 // Only the short visual is attached to the current per-eye weapon.
@@ -963,7 +1044,7 @@ void BF2Service::PublishEffectGrip(uintptr_t weapon,const Matrix4& grip){
     }
     effectGrip=next;flashGrip={};
 }
-void BF2Service::StartEffectAudit() {
+void BF2Service::StartWeaponEffects() {
     auto install=[](SafetyHookMid& target,uintptr_t address,auto callback,const auto& signature){
         unsigned char bytes[20]{};
         if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(address),bytes,sizeof(bytes),nullptr)
@@ -975,8 +1056,11 @@ void BF2Service::StartEffectAudit() {
     if(!Runtime::desktopAuditOnly){
         constexpr unsigned char shotSig[]={0x8b,0x43,0x68,0x89,0x87,0xf4,0x01,0x00,0x00,0x8b,0x43,0x6c,0x89,0x87,0x08,0x03,0x00,0x00,0x44,0x0f};
         install(rifleInit,GameAddress(0x141876dc4),AimRifle,shotSig);
+#ifdef BF2VR_DIAGNOSTICS
         Logging::Log(std::format("[AIM] Rifle init={} | hold F6 for native shots",rifleInit.enabled()));
+#endif
         aimReady=rifleInit.enabled();
+#ifdef BF2VR_DIAGNOSTICS
         constexpr unsigned char gate[]={0x48,0x85,0xd2,0x0f,0x84,0x82,0,0,0};
         constexpr unsigned char body[]={0x48,0x8b,0x86,0x98,0x02,0,0,0x48,0x8b,0x48,0x08,0x48,0x8b,0x41,0x40,0x48,0x8b,0x88,0x80,0};
         constexpr unsigned char skip[]={0x33,0xc0,0x48,0x89,0x44,0x24,0x48,0x48,0x85,0xc0,0x74,0x58};
@@ -987,6 +1071,7 @@ void BF2Service::StartEffectAudit() {
         if(matches(GameAddress(0x14187f51f),gate)&&matches(GameAddress(0x14187f5aa),skip))
             install(comparisonHook,GameAddress(0x14187f528),CompareFlash,body);
         Logging::Log(std::format("[FLASH_DRAW] paired capture={}",comparisonHook.enabled()));
+#endif
         // The store and two argument loads span 20 bytes without a relative
         // instruction. Both short and long hook forms end before the call.
         constexpr unsigned char attach[]={0x44,0x0f,0x29,0xad,0x40,0x02,0,0,
@@ -1005,7 +1090,9 @@ void BF2Service::StartEffectAudit() {
                     error.type==safetyhook::MidHook::Error::BAD_INLINE_HOOK ? int(error.inline_hook_error.type) : -1));
             }
         }
+#ifdef BF2VR_DIAGNOSTICS
         Logging::Log(std::format("[FLASH] native independent={} | F5 original placement",flashSelection.enabled()));
+#endif
     }
     // Visual effect creation copies the spawn transform from argument four.
     // F5/F6 select a visual offset only during local desktop fire.
@@ -1022,12 +1109,15 @@ void BF2Service::StartEffectAudit() {
     install(dispatchProbe[0],GameAddress(0x1409086c0),ObserveDispatch,dispatchSig0);
     constexpr unsigned char dispatchSig1[]={0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8d,0xac,0x24,0x10,0xd9,0xff,0xff};
     install(dispatchProbe[1],GameAddress(0x140907500),ObserveDispatch,dispatchSig1);
+#ifdef BF2VR_DIAGNOSTICS
     constexpr unsigned char emitterSig[]={0x48,0x89,0x54,0x24,0x10,0x53,0x48,0x83,0xec,0x30,0x48,0xc7,0x44,0x24,0x20,0xfe,0xff,0xff,0xff,0x48};
     install(emitterProbe,GameAddress(0x140a59470),ObserveEmitter,emitterSig);
+#endif
     constexpr unsigned char createdSig[]={0x33,0xdb,0x48,0x8b,0x4f,0x10,0x48,0x2b,0x4f,0x8,0x49,0xbf,0xab,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0x2a};
     install(createdProbe,GameAddress(0x140910517),ObserveCreated,createdSig);
     constexpr unsigned char particlePoseSig[]={0x48,0x8b,0xc4,0x57,0x48,0x83,0xec,0x70,0x48,0xc7,0x40,0xa8,0xfe,0xff,0xff,0xff,0x48,0x89,0x58,0x8};
     install(particlePoseProbe,GameAddress(0x140910ae0),ParticlePose,particlePoseSig);
+#ifdef BF2VR_DIAGNOSTICS
     constexpr unsigned char particleParamSig[]={0x48,0x8d,0x58,0x48,0x8b,0x78,0x3c,0xc1,0xe7,0x5,0x48,0x3,0xfb,0x48,0x3b,0xdf,0x74,0x1c,0xf,0x1f};
     install(particleParamProbe,GameAddress(0x1409106c7),ParticleParameters,particleParamSig);
     constexpr unsigned char componentSig[]={0x40,0x57,0x48,0x81,0xec,0xd0,0x2,0x0,0x0,0x48,0xc7,0x44,0x24,0x20,0xfe,0xff,0xff,0xff,0x48,0x89};
@@ -1036,15 +1126,23 @@ void BF2Service::StartEffectAudit() {
     Logging::Log(std::format("[FX] Particle pose={} parameters={}",particlePoseProbe.enabled(),particleParamProbe.enabled()));
     Logging::Log(std::format("[FX] Emitter={} result={}",emitterProbe.enabled(),createdProbe.enabled()));
     Logging::Log(std::format("[FX] Dispatch observers={}/{}",dispatchProbe[0].enabled(),dispatchProbe[1].enabled()));
+#endif
     if(!Runtime::desktopAuditOnly){
-        vrFxReady=componentParams.enabled()&&particlePoseProbe.enabled()&&particleParamProbe.enabled()&&
+        vrFxReady=
+#ifdef BF2VR_DIAGNOSTICS
+            componentParams.enabled()&&particleParamProbe.enabled()&&
+#endif
+            particlePoseProbe.enabled()&&
             createdProbe.enabled()&&dispatchProbe[0].enabled()&&dispatchProbe[1].enabled()&&visualSpawnHook.enabled();
-        Logging::Log(std::format("[FX] Tracked visual preview={}",vrFxReady.load()));
+        if(!vrFxReady)Logging::Log("[FX] Weapon effects unavailable");
         return;
     }
+#ifdef BF2VR_DIAGNOSTICS
     Logging::Log("[FX] Desktop visibility test: hold F5 to shift flash, F6 to shift bolt");
     Logging::Log(std::format("[FX] Desktop visual spawn observer={}",visualSpawnHook.enabled()));
+#endif
 }
+#ifdef BF2VR_DIAGNOSTICS
 void BF2Service::ReportEffects(const std::filesystem::path& folder) {
     FlashTrace::Save(folder);
     if(aimReady && !Runtime::desktopAuditOnly){

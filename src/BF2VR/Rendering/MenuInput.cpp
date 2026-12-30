@@ -110,9 +110,9 @@ void UpdateQuestGameplay(bool active) {
 #endif
     const auto input=triggers.Update(active && (left.isActive || right.isActive),
         left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f,GetTickCount64());
-#ifdef BF2VR_DIAGNOSTICS
+
     if(active && input.reload)ventUntil=GetTickCount64()+1400;
-#endif
+
     reloadKey.Update(active && left.isActive && right.isActive,input.reload);
     SetQuestAim(input.aim);
     const bool fire=input.fire;

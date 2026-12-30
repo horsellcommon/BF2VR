@@ -43,12 +43,14 @@
 #ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
 #include <MarkerGeometryAudit.h>
+#include "FlashTrace.h"
+#endif
 #include <WeaponProbe.h>
 #include <DirectXPackedVector.h>
 #include <WeaponRay.h>
-#include "FlashTrace.h"
+
 #include "FlashAnchor.h"
-#endif
+
 #include <UiAnchorTransform.h>
 namespace BF2VR {
 namespace {
@@ -60,8 +62,10 @@ std::filesystem::path captureDirectory;
 bool capturePending=false;
 EyeStripTrace eyeTrace,sourceTrace,rotatedTrace;
 RotationTrace rotation;
+#endif
 WeaponProbe weaponProbe;
 FlashAnchor flashAnchor;
+bool flashAnchorReady=false;
 // Sample indexed weapon sections once per layout. Never wait for a GPU readback.
 struct BarrelSurvey {
     using Buffer=Microsoft::WRL::ComPtr<ID3D11Buffer>;
@@ -81,17 +85,20 @@ struct BarrelSurvey {
             auto point=MeshFlashPoint(grip,tips[i]);
             if(BoreCandidate(ray,point,distance)){result=point;measured=true;selected=seen[i].count;}
         }
+#ifdef BF2VR_DIAGNOSTICS
         static unsigned previousProfile{},previousSection{};
         if(profile!=previousProfile || selected!=previousSection){
             previousProfile=profile;previousSection=selected;
             Logging::Log(std::format("[BORE_SELECT] profile={} section={} measured={} axial_mm={:.1f}",profile,selected,measured,measured?distance*1000:0.f));
         }
+#endif
         return result;
     }
     void Record(unsigned count){
         if(partCount<parts.size())parts[partCount++]=count;
     }
     void Report(){
+#ifdef BF2VR_DIAGNOSTICS
         std::sort(parts.begin(),parts.begin()+partCount);
         if(parts!=previous){previous=parts;stable=0;}
         else if(stable<10 && ++stable==10 && partCount){
@@ -99,6 +106,7 @@ struct BarrelSurvey {
             for(unsigned i=0;i<partCount;i++)ids+=std::to_string(parts[i])+",";
             Logging::Log(std::format("[BORE_PARTS] profile={} sections={}",boreProfile.load(),ids));
         }
+#endif
         for(unsigned i=0;i<used;i++){equipped[i]=current[i];current[i]=false;}
         parts.fill(0);partCount=0;
     }
@@ -160,11 +168,15 @@ struct BarrelSurvey {
             }
             if(right>left && top>bottom && fabs(left+right)<.05f){
                 tips[used-1]={(left+right)*.5f,(top+bottom)*.5f,hi[2],1};
+#ifdef BF2VR_DIAGNOSTICS
                 Logging::Log(std::format("[BORE_TIP] profile={} section={} xyz={:.4f},{:.4f},{:.4f}",k.profile,k.count,tips[used-1].x,tips[used-1].y,hi[2]));
+#endif
             }
         }
         ctx->Unmap(vertices.Get(),0);ctx->Unmap(indices.Get(),0);vertices.Reset();indices.Reset();
+#ifdef BF2VR_DIAGNOSTICS
         Logging::Log(std::format("[BORE_MESH] profile={} section={}/{} stride={} valid={} bounds=({:.4f},{:.4f},{:.4f})..({:.4f},{:.4f},{:.4f}) sample={:x}/{:x}/{:x}",k.profile,k.count,k.start,k.stride,valid,lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],raw[0],raw[1],raw[2]));
+#endif
     }
 } barrelSurvey;
 WeaponMotion weaponMotion;
@@ -198,7 +210,9 @@ void UpdateWeaponMotion(bool ready) {
     if(GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState('R')&0x8000))
         ventUntil=GetTickCount64()+1400;
     barrelValid=false;
+#ifdef BF2VR_DIAGNOSTICS
     const bool wasTracking=WeaponProbe::tracking;
+#endif
     WeaponProbe::tracking=false;
     if(!WeaponProbe::requested)weaponMotion.calibrated=false;
     else if(ControllerOwnsWeapon(ready) && OpenXRService::xrFocused && OpenXRService::poseTracked &&
@@ -233,6 +247,7 @@ void UpdateWeaponMotion(bool ready) {
             }
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     if(barrelValid){
         static int previousProfile=-1;
         const int active=GripProfiles::active.load();
@@ -241,14 +256,17 @@ void UpdateWeaponMotion(bool ready) {
             Logging::Log(std::format("[BOLT] weapon profile={}",GripProfiles::ids[active]));
         }
     }
+#endif
     hideGameReticle=barrelValid;
     automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
     BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
     if(!WeaponProbe::tracking)weaponMotion.calibrated=false;
+#ifdef BF2VR_DIAGNOSTICS
     if(wasTracking!=WeaponProbe::tracking)
         Logging::Log(WeaponProbe::tracking?"[WEAPON] Right grip tracking active":"[WEAPON] Native view restored");
-}
 #endif
+}
+
 std::atomic_bool auditActive=false;
 bool auditPending=false;
 bool startupSelection=false;
@@ -448,9 +466,9 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
     }
     if(worldLayer && Runtime::hudMarkerReprojection && !uiFrameReproject && !Runtime::desktopAuditOnly) {draw();return;}
     bool suppressAim=false;
-#ifdef BF2VR_DIAGNOSTICS
+
     suppressAim=hideGameReticle.load();
-#endif
+
     const bool aimLayer=(suppressAim || uiFrameAimValid) && aimCandidate;
     if(!original || !vertex || (stride!=32 && stride!=40 && stride!=56) || count<5 || count>64 || (!worldLayer && !aimLayer)) {draw();return;}
     // Preserve the game's render pass for unsupported target layouts.
@@ -538,14 +556,23 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
 #ifdef BF2VR_DIAGNOSTICS
     if(rotation.active.load(std::memory_order_relaxed))
         (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
-    FlashTrace::Draw(context,context==D3DService::pContext,kind,count,instances,start,base,first);
+    FlashTrace::Draw(context,kind,count,instances,start,base,first);
+#endif
     if(kind==2 && FlashAnchor::Matches(count,true) &&
        (count>=96 || (count<=54 && boreProfile.load()==23106) || (!automaticCooling && GetTickCount64()>=ventUntil.load())) && instances==1 && !base && !first &&
        context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
        barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
-       !(GetAsyncKeyState(VK_F4)&0x8000)){
+#ifdef BF2VR_DIAGNOSTICS
+       !(GetAsyncKeyState(VK_F4)&0x8000) &&
+#endif
+       flashAnchorReady){
         Vec4 tip{},spawn{};
-        auto trackedDraw=[&]{ FlashTrace::Corrected(context,count);original(); };
+        auto trackedDraw=[&]{
+#ifdef BF2VR_DIAGNOSTICS
+            FlashTrace::Corrected(context,count);
+#endif
+            original();
+        };
         Vec4 clusterTip{};
         bool measured{};
         const auto basePoint=barrelSurvey.Target(barrelRay,barrelGrip,boreProfile.load(),measured);
@@ -559,7 +586,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     if(kind==2 && count && count<=240 && count%6==0 && instances==1 && !base && !first &&
        context==D3DService::pContext && barrelValid && WeaponProbe::tracking &&
        barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye() &&
-       (automaticCooling || GetTickCount64()<ventUntil.load()) && !(GetAsyncKeyState(VK_F2)&0x8000)){
+#ifdef BF2VR_DIAGNOSTICS
+       !(GetAsyncKeyState(VK_F2)&0x8000) &&
+#endif
+       flashAnchorReady && (automaticCooling || GetTickCount64()<ventUntil.load())){
         static uint64_t revision{};
         static int eye=-1;
         static uintptr_t weapon{};
@@ -576,9 +606,11 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
             if(flashAnchor.Run(count,start,target.o.x,target.o.y,target.o.z,original,&pose))return;
         }
     }
+#ifdef BF2VR_DIAGNOSTICS
     MarkerGeometryAudit::Draw(context,kind,count,instances,start,base,first);
     if(Runtime::desktopAuditOnly && context==D3DService::pContext && kind==2 &&
        instances==1 && base==0 && first==0 && visibilityProbe.Hide(context,count,start))return;
+#endif
     const bool preview=Runtime::desktopAuditOnly && WeaponProbe::until.load()!=0 &&
                        GetTickCount64()<WeaponProbe::until.load();
     // Resolve known arms before weapon sections or optional accessory probes.
@@ -611,8 +643,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
        instances==1 && !base && !first && WeaponProbe::tracking &&
        WeaponProbe::HeavyShroud(count,start,GripProfiles::active) &&
        WeaponProbe::MatchesLayout(context,44,DXGI_FORMAT_R10G10B10A2_UNORM)) {
+#ifdef BF2VR_DIAGNOSTICS
         WeaponProbe::barrelSeen.fetch_or(16);
         if((WeaponProbe::barrelMask.load() & 16) && GetTickCount64()<WeaponProbe::barrelUntil.load())return;
+#endif
         weaponProbe.Run(original,false,(weaponMotion.pairMode&WeaponMotion::ModelGrip)!=0,16);
         return;
     }
@@ -621,8 +655,10 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
        GripProfiles::active==GripProfiles::Find(37932)) {
         barrel=WeaponProbe::Barrel(count,start);
         if(barrel && WeaponProbe::MatchesAttachment(context,count,start)) {
+#ifdef BF2VR_DIAGNOSTICS
             WeaponProbe::barrelSeen.fetch_or(barrel);
             if((WeaponProbe::barrelMask.load() & barrel) && GetTickCount64()<WeaponProbe::barrelUntil.load())return;
+#endif
         } else barrel=0;
     }
     if((preview || WeaponProbe::tracking) && context==D3DService::pContext &&
@@ -636,10 +672,12 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         }
     }
     if(context==D3DService::pContext && (kind==2 || barrel) && instances==1 && !base && !first) {
+#ifdef BF2VR_DIAGNOSTICS
         if(WeaponProbe::tracking && WeaponProbe::SpecialistCheck(context,count,start)) {
             weaponProbe.Run(original,true);
             return;
         }
+#endif
         if(Runtime::desktopAuditOnly ? preview : WeaponProbe::tracking) {
             const auto* part=WeaponProbe::Weapon(count,start);
             if((part && WeaponProbe::MatchesLayout(context,part->stride,part->format)) ||
@@ -655,7 +693,7 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
        context==D3DService::pContext &&
        (kind==1 || kind==2) && instances==1 && !base && !first && count>=12 &&
        weaponProbe.TryExtra(original,preview))return;
-#endif
+
     RecordDraw(context,kind,count,instances);
     ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,original);});
 }
@@ -1105,9 +1143,11 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
             }
             if(Runtime::desktopAuditOnly && GetForegroundWindow()==gameWindow && !FlashTrace::frame)
                 FlashTrace::VentTick((GetAsyncKeyState('R')&0x8000)!=0,(GetAsyncKeyState(VK_F3)&0x8000)!=0);
+#endif
             barrelSurvey.Report();
             barrelSurvey.Poll(pContext);
             weaponProbe.NextFrame();
+#ifdef BF2VR_DIAGNOSTICS
             MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
             ++uiPlacementFrame;
@@ -1182,11 +1222,12 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                         }
 #endif
                         bool guardEligible=desc.BufferCount==3 && desc.SwapEffect==DXGI_SWAP_EFFECT_DISCARD;
-#ifdef BF2VR_DIAGNOSTICS
+
                         const bool current=barrelValid && WeaponProbe::tracking &&
                             barrelRevision==OpenXRService::poseRevision && barrelEye==OpenXRService::RenderEye();
                         const bool gameplay=current && AllowGameplayHudTransform();
                         BF2Service::PublishEffectGrip(gameplay?barrelWeapon:0,barrelGrip);
+#ifdef BF2VR_DIAGNOSTICS
                         guardEligible=guardEligible && !OpenXRService::sourcePair && !Runtime::swapCapturedEyes;
 #endif
                         hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
@@ -1235,11 +1276,11 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                 }
                 if (!OpenXRService::xrExiting) {
                     OpenXRService::FinishEye();
-#ifdef BF2VR_DIAGNOSTICS
+
                     UpdateWeaponMotion(OpenXRService::PrepareDraw());
-#else
-                    OpenXRService::PrepareDraw();
-#endif
+
+
+
 
                 }
             }
@@ -1319,11 +1360,12 @@ int D3DService::CaptureResources() {
     frameBlitter = std::make_unique<FrameBlitter>();
     const HRESULT blitHr = frameBlitter->Initialize(pDevice, pContext);
     if (FAILED(blitHr)) { Logging::Log("[D3D11] Isolated frame-copy pipeline unavailable", static_cast<int>(blitHr)); return -1; }
-#ifdef BF2VR_DIAGNOSTICS
-    if(!flashAnchor.Initialize(pDevice,pContext))Logging::Log("[FLASH] Anchor unavailable");
+
+    flashAnchorReady=flashAnchor.Initialize(pDevice,pContext);
+    if(!flashAnchorReady)Logging::Log("[FLASH] Anchor unavailable");
     if(FAILED(weaponProbe.Initialize(pDevice,pContext)))
         Logging::Log("[WEAPON] Weapon transform unavailable");
-#endif
+
     presentAddress = probe.PresentAddress();
     pSwapChain = nullptr;
     Logging::Log("[D3D11] Captured real IDXGISwapChain::Present from temporary hidden probe");

@@ -170,9 +170,9 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
 
 void VrOptions::Initialize(const std::filesystem::path& directory) {
     folder=directory;
-#ifdef BF2VR_DIAGNOSTICS
+
     GripProfiles::Load(folder/L"WeaponOffsets.txt");
-#endif
+
 }
 
 bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {

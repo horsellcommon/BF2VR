@@ -19,7 +19,7 @@ struct CoolingWindow {
         return id && id==weapon && burst>=3 && now-last>=96 && now-last<3000;
     }
 };
-#ifdef BF2VR_DIAGNOSTICS
+
 inline std::atomic<uint64_t> ventUntil{};
 inline std::atomic<int> boreMm{0};
 inline std::atomic<unsigned> boreProfile{};
@@ -27,8 +27,10 @@ inline std::atomic<uint64_t> boreTrim{};
 constexpr uint64_t PackBore(unsigned id,int height,int length){
     return (uint64_t(id)<<32)|(uint64_t(uint16_t(height))<<16)|uint16_t(length);
 }
+#ifdef BF2VR_DIAGNOSTICS
 inline std::atomic<uint64_t> triggerDown{},fireSent{},firstShotMs{},dispatchMs{};
 #endif
+
 inline void AdjustBore(Matrix4& muzzle,int mm){
     const float d=mm*.001f;
     muzzle.o.x+=d*muzzle.y.x;
@@ -175,7 +177,7 @@ inline bool PlaceWeapon(const Matrix4& grip,const Matrix4& model,const Matrix4& 
     constexpr Matrix4 anchor{{-1,0,0,0},{0,1,0,0},{0,0,-1,0},{0,.035f,-.030f,1}};
     const auto placed=ComposeRigid(grip,anchor);
     out={placed,ComposeRigid(placed,tip)};
-#ifdef BF2VR_DIAGNOSTICS
+
     AdjustBore(out.muzzle,boreMm.load());
     const auto trim=boreTrim.load();
     if(trim && (trim>>32)==boreProfile.load()){
@@ -185,7 +187,7 @@ inline bool PlaceWeapon(const Matrix4& grip,const Matrix4& model,const Matrix4& 
         out.muzzle.o.y+=extension*out.muzzle.z.y;
         out.muzzle.o.z+=extension*out.muzzle.z.z;
     }
-#endif
+
     return ValidRigid(out.muzzle);
 }
 inline bool MakeWeaponRay(const Matrix4& grip,const Matrix4& model,const Matrix4& muzzle,WeaponRay& result) {
