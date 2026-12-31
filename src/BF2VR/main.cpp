@@ -35,9 +35,7 @@
 #include <WeaponRay.h>
 #include <WeaponProbe.h>
 namespace BF2VR {
-#ifdef BF2VR_DIAGNOSTICS
 LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = nullptr;
-#endif
 void ReadHorizontalScale(const std::filesystem::path& folder) {
     std::ifstream file(folder/L"HorizontalScale.txt");
     float value;char extra;
@@ -74,8 +72,8 @@ void Shutdown() {
         } else Logging::Log("[CORE] Desktop resize request failed");
         squareSource.exitSize=0;
     }
-#ifdef BF2VR_DIAGNOSTICS
     SetUnhandledExceptionFilter(previousFilter);
+#ifdef BF2VR_DIAGNOSTICS
     CrashTrace::Stop();
 #endif
     Logging::Log("[CORE] Mod disabled. Restart the game before loading again. DLL retained for callback safety.");
@@ -104,9 +102,9 @@ DWORD WINAPI MainThread(void*) {
 #ifdef BF2VR_DIAGNOSTICS
     AllocConsole();
     FILE* stream = nullptr; freopen_s(&stream, "CONOUT$", "w", stdout);
-    previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
 #endif
     Logging::Log("[CORE] BF2VR improved; offline Arcade only");
+    previousFilter = SetUnhandledExceptionFilter(Logging::UnhandledHandler);
 #ifdef BF2VR_DIAGNOSTICS
     CrashTrace::Start();
 #endif
@@ -130,8 +128,8 @@ DWORD WINAPI MainThread(void*) {
         Logging::Log("[CORE] Unsupported game image or camera signature. No hooks installed.");
         // Full shutdown touches the renderer, which has not been validated.
         Runtime::enabled=false;
-#ifdef BF2VR_DIAGNOSTICS
         SetUnhandledExceptionFilter(previousFilter);
+#ifdef BF2VR_DIAGNOSTICS
         CrashTrace::Stop();
         FreeConsole();
 #endif
