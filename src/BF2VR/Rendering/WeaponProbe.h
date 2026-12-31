@@ -66,7 +66,7 @@ struct OpenGlove {
         }
         return pose;
     }
-    template<class Draw> static void Run(ID3D11Device* device,ID3D11DeviceContext* ctx,Draw&& draw,float pressure=0) {
+    template<class Draw> static void Run(ID3D11Device* device,ID3D11DeviceContext* ctx,Draw&& draw,float pressure=0,bool right=false) {
         using Microsoft::WRL::ComPtr;
         ComPtr<ID3D11ShaderResourceView> instance,palette;
         ctx->VSGetShaderResources(0,1,&instance);ctx->VSGetShaderResources(2,1,&palette);
@@ -88,7 +88,7 @@ struct OpenGlove {
         static ComPtr<ID3D11UnorderedAccessView> target;
         static ComPtr<ID3D11Buffer> fingers;
         if(!fingers){
-            D3D11_BUFFER_DESC desc{};desc.ByteWidth=sizeof(Pose);desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            D3D11_BUFFER_DESC desc{};desc.ByteWidth=sizeof(Pose)+16;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             if(FAILED(device->CreateBuffer(&desc,nullptr,&fingers))){draw();return;}
         }
         static UINT capacity=0;
@@ -97,15 +97,16 @@ struct OpenGlove {
 Buffer<float4> instanceData:register(t0);
 StructuredBuffer<float4> bones:register(t1);
 RWStructuredBuffer<float4> result:register(u0);
-cbuffer Fingers:register(b0){float4 joint[72];};
+cbuffer Fingers:register(b0){float4 joint[72];uint wristIndex;};
 [numthreads(72,1,1)]
 void CS(uint i:SV_GroupIndex){
     uint n,stride;bones.GetDimensions(n,stride);
     uint base=asuint(instanceData[12].x);
-    if(base>n-186)return;
-    float4 wrist=bones[base+37*3+i%3];
+    uint end=(wristIndex+25)*3;
+    if(n<end || base>n-end)return;
+    float4 wrist=bones[base+wristIndex*3+i%3];
     uint k=(i/3)*3;
-    result[base+38*3+i]=wrist.x*joint[k]+wrist.y*joint[k+1]+wrist.z*joint[k+2]+float4(0,0,0,wrist.w);
+    result[base+(wristIndex+1)*3+i]=wrist.x*joint[k]+wrist.y*joint[k+1]+wrist.z*joint[k+2]+float4(0,0,0,wrist.w);
 })";
             ComPtr<ID3DBlob> blob;
             if(FAILED(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"CS","cs_5_0",0,0,&blob,nullptr)) ||
@@ -134,7 +135,14 @@ void CS(uint i:SV_GroupIndex){
         c->CopySubresourceRegion(copy.Get(),0,0,0,0,src.Get(),0,&box);
         ID3D11ShaderResourceView* inputs[]{instance.Get(),palette.Get()};
         auto* uav=target.Get();
-        const Pose pose=Curl(pressure);
+        struct Constants {Pose pose;UINT wrist,pad[3];};
+        Constants pose{Curl(pressure),right?83u:37u,{}};
+        static_assert(sizeof(Constants)==sizeof(Pose)+16);
+        if(right)for(auto& m:pose.pose){
+            // Reflect the joint chain across the character's sagittal plane.
+            m._12=-m._12;m._13=-m._13;m._14=-m._14;
+            m._21=-m._21;m._31=-m._31;
+        }
         c->UpdateSubresource(fingers.Get(),0,nullptr,&pose,0,0);
         auto* params=fingers.Get();c->CSSetConstantBuffers(0,1,&params);
         c->CSSetShader(shader.Get(),nullptr,0);c->CSSetShaderResources(0,2,inputs);
@@ -315,6 +323,43 @@ struct LeftGloveTrim {
         return ComposeRigid(grip,GripProfiles::Transform({
             .001f*millimetres[0].load(),.001f*millimetres[1].load(),-.001f*millimetres[2].load(),1},
             {0,0,0,degrees[0].load(),degrees[1].load(),degrees[2].load()}));
+    }
+};
+struct RightGloveTrim {
+    static constexpr int defaults[2][6]={{-10,26,-130,-1,-18,-2},{0,0,0,0,0,-56}};
+    static inline std::atomic_int values[2][6]={{-10,26,-130,-1,-18,-2},{0,0,0,0,0,-56}};
+    static Matrix4 Transform(bool equipped) {
+        auto& v=values[equipped];
+        return GripProfiles::Transform({.001f*v[3],.001f*v[4],-.001f*v[5],1},
+            {0,0,0,v[0].load(),v[1].load(),v[2].load()});
+    }
+};
+struct ShoulderSlot {
+    bool equipped=false,armed=false;
+    uint64_t since=0,last=0;
+    uintptr_t player=0;
+    void Begin(uintptr_t id){
+        if(id && player!=id){*this={};player=id;}
+    }
+    bool Update(bool active,const Matrix4& head,Vec4 hand,float grip,uint64_t now){
+        if(!active || !ValidRigid(head) || !std::isfinite(grip)){
+            armed=false;since=0;return false;
+        }
+        if(now-last>160)since=0;
+        last=now;
+        if(grip<.3f){armed=true;since=0;return false;}
+        const float len=std::hypot(head.z.x,head.z.z);
+        if(!armed || len<.25f || grip<.65f){since=0;return false;}
+        const float dx=hand.x-head.o.x,dz=hand.z-head.o.z;
+        const float x=(dx*head.z.z-dz*head.z.x)/len;
+        const float z=(dx*head.z.x+dz*head.z.z)/len;
+        const float y=hand.y-head.o.y;
+        if(!(x>.09f && x<.51f && y>-.27f && y<.24f && z>-.12f && z<.35f)){
+            since=0;return false;
+        }
+        if(!since)since=now;
+        if(now-since<120)return false;
+        armed=false;since=0;equipped=!equipped;return true;
     }
 };
 struct SupportGrip {
@@ -698,7 +743,7 @@ public:
         return true;
     }
     static inline bool tracking=false;
-    bool controllerOrientation=false;
+    bool controllerOrientation=false,stowed=false;
     void SetMotion(const Matrix4& value,bool preserveOrigin=false,float focal=0,bool direct=false) {
         controllerOrientation=direct;
         motion=value;
@@ -758,7 +803,7 @@ void CS(uint i:SV_GroupIndex) {
         // Native pose after a square resize. Keep the game vertical FOV (including
         // ADS), depth and animation. Correct only the cached horizontal aspect.
         if(i==6 || i==10 || i==14)row*=v[7].y/v[6].x;
-    } else if(localView && dx.w!=0) {
+    } else if(localView && dx.w==1) {
         // Collapse clip-space X only in the private first-person draw.
         if(i==6 || i==10 || i==14)row=0;
     } else if(localView) {
@@ -806,6 +851,10 @@ void CS(uint i:SV_GroupIndex) {
                     if(!all(abs(origin-float3(.12,-.15,-.20))<.55) || !all(alignment>.60)) {
                         result[i]=row;return;
                     }
+                }
+                if(dx.w==3) {
+                    if(i==6 || i==10 || i==14)row=0;
+                    result[i]=row;return;
                 }
                 float3x3 modelToAim=float3x3(-1,0,0,0,1,0,0,0,-1);
                 rot=mul(mul(rot,modelToAim),transpose(basis));
@@ -873,6 +922,16 @@ void CS(uint i:SV_GroupIndex) {
         if(!CandidateLayout(stride,rt.Format))return false;
         return Submit(draw,false,true,0,true,desktop);
     }
+    static Matrix4 RightMotion(const Matrix4& eye,const Matrix4& grip,float scale) {
+        // Mirror left calibration and cancel the difference between the two
+        // native E-11 wrist orientations in the measured idle pose.
+        const Matrix4 wrist{{-.080f,-.932f,-.353f,0},{.813f,.144f,-.564f,0},
+                            {.576f,-.332f,.747f,0},{0,0,0,1}};
+        auto trim=RightGloveTrim::Transform(false);
+        auto delta=ComposeRigid(InverseRigid(eye),ComposeRigid(grip,ComposeRigid(trim,wrist)));
+        delta.o.x*=scale;delta.o.y*=scale;delta.o.z*=scale;
+        return delta;
+    }
     static Matrix4 LeftMotion(const Matrix4& eye,const Matrix4& grip,float scale) {
         auto delta=ComposeRigid(InverseRigid(eye),LeftGloveTrim::Apply(grip));
         delta.o.x*=scale;delta.o.y*=scale;delta.o.z*=scale;
@@ -902,7 +961,7 @@ void GS(triangle Vertex input[3],inout PointStream<Vertex> outputStream) {
         viewDesc.Buffer.NumElements=8673;
         return SUCCEEDED(device->CreateShaderResourceView(palmBuffer.Get(),&viewDesc,&palmView));
     }
-    template<class Draw> void TrackLeft(Draw&& draw,const Matrix4& delta,float focal) {
+    template<class Draw> void TrackPalm(Draw&& draw,const Matrix4& delta,float focal) {
         D3D11_PRIMITIVE_TOPOLOGY topology{};ctx->IAGetPrimitiveTopology(&topology);
         Ptr<ID3D11GeometryShader> gs;ctx->GSGetShader(&gs,nullptr,nullptr);
         ID3D11Buffer* streams[4]{};ctx->SOGetTargets(4,streams);
@@ -931,6 +990,16 @@ void GS(triangle Vertex input[3],inout PointStream<Vertex> outputStream) {
     }
     template<class Draw> void SupportHand(Draw&& draw) {
         if(!Submit(draw,false,true,0,false,false,false,true,false,true))draw();
+    }
+    template<class Draw> void EquippedHand(Draw&& draw) {
+        // Adjust only the glove in weapon space. Restore the original constants
+        // before any following weapon, attachment or support draw.
+        const auto saved=motion;
+        motion=ComposeRigid(saved,RightGloveTrim::Transform(true));
+        motion.o.w=saved.o.w;motion.y.w=saved.y.w;
+        dirty=true;
+        SupportHand(draw);
+        motion=saved;dirty=true;
     }
     template<class Draw> void NativeSquare(Draw&& draw,bool arm=false) {
         if(!Submit(draw,false,false,0,false,false,true,arm))draw();
@@ -967,7 +1036,7 @@ private:
         if(square || dirty || hide!=wasHidden || model || motion.z.w!=0) {
             auto data=motion;
             motion.z.w=data.z.w=support?6.f:palm?5.f:desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
-            data.x.w=square?2.f:hide?1.f:0.f;
+            data.x.w=square?2.f:hide?1.f:stowed && model && !arm?(extra?3.f:1.f):0.f;
             ctx->UpdateSubresource(params.Get(),0,nullptr,&data,0,0);
             dirty=square;wasHidden=hide;
         }

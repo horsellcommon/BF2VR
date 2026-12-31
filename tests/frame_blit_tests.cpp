@@ -699,6 +699,18 @@ int main() {
                 if(pressure>0)require(std::abs(pose[3]._11-1)>.01f,"squeeze curls fingers");
             }
             {
+                BF2VR::ShoulderSlot slot;slot.Begin(123);
+                Vec4 hand{.24f,-.09f,.04f,1};
+                require(!slot.equipped && !slot.Update(true,head,hand,1,10),"start empty, ignore held grip");
+                slot.Update(true,head,hand,0,20);
+                require(!slot.Update(true,head,hand,1,30) && slot.Update(true,head,hand,1,150) && slot.equipped,"draw over shoulder");
+                require(!slot.Update(true,head,hand,1,400) && slot.equipped,"one toggle per squeeze");
+                slot.Update(true,head,hand,0,410);
+                slot.Update(true,head,hand,1,420);
+                require(slot.Update(true,head,hand,1,550) && !slot.equipped,"stow on second squeeze");
+                slot.equipped=true;slot.Begin(123);require(slot.equipped,"retain on same player");
+                slot.Begin(456);require(!slot.equipped,"new player starts empty");
+                require(BF2VR::ValidRigid(BF2VR::WeaponProbe::RightMotion(head,head,1.f)),"right wrist pose");
                 BF2VR::SupportGrip support;
                 auto palm=head;palm.o.z=-.235f;
                 require(!support.Update(true,.2f,head,palm,1) && support.Update(true,.7f,head,palm,1),"support requires squeeze");
@@ -770,7 +782,7 @@ int main() {
                 ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
                 Matrix4 wrist{{0,1,0,0},{-1,0,0,0},{0,0,1,0},{-.1f,.1f,-.4f,1}};
                 int calls=0;
-                probe.TrackLeft([&]{
+                probe.TrackPalm([&]{
                     if(!calls++){ctx->Draw(8673,0);return;}
                     ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
                     std::vector<unsigned char> data;
@@ -1009,6 +1021,15 @@ int main() {
                     bind(2,glove,sizeof(glove));
                     auto aim=head;aim.o={.2f,-.15f,-.45f,1};
                     probe.SetMotion(aim,true,.76733f,true);
+                    probe.stowed=true;
+                    probe.Run([&]{
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"stowed blaster readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(out[6][0]==0 && out[2][0]==1,"stowed blaster hidden");
+                    },false,true);
                     probe.SupportHand([&]{
                         ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
                         std::vector<unsigned char> data;
@@ -1017,7 +1038,21 @@ int main() {
                         float out[80][4];memcpy(out,data.data(),sizeof(out));
                         require(std::abs(out[2][0]+1)<1e-5f && std::abs(out[2][3]-.32f)<1e-5f &&
                             std::abs(out[3][3]-.005f)<1e-5f,"support hand uses weapon transform");
+                        require(out[6][0]>.7f,"glove remains visible");
                     });
+                    probe.stowed=false;
+                    BF2VR::RightGloveTrim::values[1][5]=-40;
+                    auto checkGrip=[&](float z){
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"grip adjustment readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[4][3]-z)<1e-5f,"right grip adjustment isolated");
+                    };
+                    probe.EquippedHand([&]{checkGrip(-.72f);});
+                    probe.SupportHand([&]{checkGrip(-.76f);});
+                    BF2VR::RightGloveTrim::values[1][5]=BF2VR::RightGloveTrim::defaults[1][5];
                     bind(2,bones,sizeof(bones));
                 }
                 // Unknown weapon and attachment layouts use the same native grip.

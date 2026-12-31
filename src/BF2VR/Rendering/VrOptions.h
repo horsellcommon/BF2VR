@@ -9,6 +9,7 @@ struct VrOptions {
     static bool Update();
     static bool IsVisible();
     static bool HandPage();
+    static bool RightPage();
 #ifdef BF2VR_DIAGNOSTICS
     static bool WeaponPage();
 #endif

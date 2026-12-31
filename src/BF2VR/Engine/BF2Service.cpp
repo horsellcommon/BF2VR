@@ -359,9 +359,9 @@ static bool LocalWeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& owner,uin
     return true;
 }
 
-bool BF2Service::WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped) {
+bool BF2Service::WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped,uintptr_t* player) {
     uintptr_t owner{};
-    return LocalWeaponPoses(model,muzzle,owner,equipped);
+    return LocalWeaponPoses(model,muzzle,owner,equipped,player);
 }
 
 

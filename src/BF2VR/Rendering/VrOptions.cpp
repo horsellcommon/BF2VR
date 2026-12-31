@@ -43,7 +43,15 @@ std::filesystem::path folder;
 std::atomic_bool visible=false;
 std::atomic_int page=0;
 constexpr std::array handLabels{L"Pitch",L"Yaw",L"Roll",L"Left / Right",L"Down / Up",L"Back / Forward"};
-std::atomic_int handSave=0;
+std::atomic_int handSave[3]{};
+constexpr std::array handFiles{L"LeftHandCalibration.txt",L"RightHandCalibration.txt",L"RightGripCalibration.txt"};
+std::atomic_int& HandAxis(int profile,int axis) {
+    if(profile)return RightGloveTrim::values[profile-1][axis];
+    return axis<3?LeftGloveTrim::degrees[axis]:LeftGloveTrim::millimetres[axis-3];
+}
+int HandDefault(int profile,int axis) {
+    return profile?RightGloveTrim::defaults[profile-1][axis]:LeftGloveTrim::defaults[axis];
+}
 struct Adjustment {int row=-1;int delta=0;}; // zero delta restores the selected default
 std::atomic<Adjustment> adjustment{Adjustment{}};
 std::atomic_int selected=0;
@@ -66,7 +74,7 @@ float Value(int row) {
 }
 bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     const int current=page.load();
-    const bool hand=current==3;
+    const bool hand=current>=3;
 #ifdef BF2VR_DIAGNOSTICS
     const bool effects=current==2,weapon=current==1;
     const int id=GripProfiles::active.load();
@@ -94,13 +102,14 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
     }
 #endif
     if(hand) {
-        title=handSave<0?L"LEFT HAND    Save failed":L"LEFT HAND    [Tab] Options";
+        constexpr std::array headings{L"LEFT HAND   [Tab] Right hand",L"RIGHT HAND (empty)   [Tab] Grip",L"RIGHT GRIP (equipped)   [Tab] Options"};
+        title=handSave[current-3]<0?L"Hand calibration save failed":headings[current-3];
         text+=title;
     }
     for(int i=0;i<count;++i) {
         if(hand) {
-            lines[i]=i<3 ? std::format(L"{}     {:+d} degrees",handLabels[i],LeftGloveTrim::degrees[i].load())
-                         : std::format(L"{}     {:+.1f} cm",handLabels[i],LeftGloveTrim::millimetres[i-3].load()*.1f);
+            lines[i]=i<3 ? std::format(L"{}     {:+d} degrees",handLabels[i],HandAxis(current-3,i).load())
+                         : std::format(L"{}     {:+.1f} cm",handLabels[i],HandAxis(current-3,i).load()*.1f);
             text+=lines[i];continue;
         }
 #ifdef BF2VR_DIAGNOSTICS
@@ -183,15 +192,15 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
 
 void VrOptions::Initialize(const std::filesystem::path& directory) {
     folder=directory;
-    std::ifstream in(folder/L"LeftHandCalibration.txt");
-    for(int i=0;i<6;++i) {
-        auto& axis=i<3?LeftGloveTrim::degrees[i]:LeftGloveTrim::millimetres[i-3];
-        const int limit=i<3?180:300;
-        int value=0;
-        axis=(in>>value)?std::clamp(value,-limit,limit):LeftGloveTrim::defaults[i];
+    for(int profile=0;profile<3;++profile) {
+        std::ifstream in(folder/handFiles[profile]);
+        for(int i=0;i<6;++i) {
+            const int limit=i<3?180:300;
+            int value=0;
+            HandAxis(profile,i)=(in>>value)?std::clamp(value,-limit,limit):HandDefault(profile,i);
+        }
+        handSave[profile]=0;
     }
-    handSave=0;
-
     GripProfiles::Load(folder/L"WeaponOffsets.txt");
 
 }
@@ -206,22 +215,23 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     if(key==VK_TAB) {
         if(message==WM_KEYDOWN && !(flags&(1ll<<30))) {
 #ifdef BF2VR_DIAGNOSTICS
-            page=(page.load()+1)%4;
+            page=(page.load()+1)%6;
 #else
-            page=page==3?0:3;
+            page=page==0?3:(page.load()+1)%6;
 #endif
             selected=0;
         }
         return true;
     }
-    if(page==3 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
+    if(page>=3 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
         if(message==WM_KEYDOWN && key!=VK_RETURN) {
             const int row=std::clamp(selected.load(),0,5);
-            auto& value=row<3?LeftGloveTrim::degrees[row]:LeftGloveTrim::millimetres[row-3];
+            const int profile=page.load()-3;
+            auto& value=HandAxis(profile,row);
             const int limit=row<3?180:300;
             int step=(GetKeyState(VK_SHIFT)&0x8000)?5:1;
-            value=key=='R'?LeftGloveTrim::defaults[row]:std::clamp(value.load()+(key==VK_LEFT?-step:step),-limit,limit);
-            handSave=1;
+            value=key=='R'?HandDefault(profile,row):std::clamp(value.load()+(key==VK_LEFT?-step:step),-limit,limit);
+            handSave[profile]=1;
         }
         return true;
     }
@@ -254,7 +264,7 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     if(page==1)count=static_cast<int>(gripLabels.size());
     if(page==2)count=static_cast<int>(effectLabels.size());
 #endif
-    if(page==3)count=static_cast<int>(handLabels.size());
+    if(page>=3)count=static_cast<int>(handLabels.size());
     if(key==VK_UP || key==VK_DOWN)
         selected=(row+count+(key==VK_UP?-1:1))%count;
     else if(key==VK_RETURN && row==7)recenter=true;
@@ -266,22 +276,23 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
 #ifdef BF2VR_DIAGNOSTICS
 bool VrOptions::WeaponPage() {return page==1;}
 #endif
-bool VrOptions::HandPage() {return page==3;}
+bool VrOptions::HandPage() {return page>=3;}
+bool VrOptions::RightPage() {return page>=4;}
 bool VrOptions::IsVisible() {return visible;}
 
-static void SaveHand() {
+static void SaveProfile(int profile) {
     int pending=1;
-    if(!handSave.compare_exchange_strong(pending,0))return;
-    const auto path=folder/L"LeftHandCalibration.txt";
+    if(!handSave[profile].compare_exchange_strong(pending,0))return;
+    const auto path=folder/handFiles[profile];
     auto tmp=path;tmp+=L".tmp";
     std::ofstream out(tmp);
-    for(auto& angle:LeftGloveTrim::degrees)out<<angle.load()<<' ';
-    for(auto& mm:LeftGloveTrim::millimetres)out<<mm.load()<<' ';
+    for(int i=0;i<6;++i)out<<HandAxis(profile,i).load()<<' ';
     out.close();
     if(!out || !MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) {
-        pending=0;handSave.compare_exchange_strong(pending,-1);
+        pending=0;handSave[profile].compare_exchange_strong(pending,-1);
     }
 }
+static void SaveHand() {for(int i=0;i<3;++i)SaveProfile(i);}
 bool VrOptions::Update() {
     SaveHand();
 #ifdef BF2VR_DIAGNOSTICS

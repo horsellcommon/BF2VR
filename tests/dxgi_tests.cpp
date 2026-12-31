@@ -279,6 +279,16 @@ int main() {
             require((in>>x>>y>>z>>h>>v>>d) && x>-10 && h<1 && v>-19 && d>2,"hand translation axes");
         }
         std::filesystem::remove(dir/L"LeftHandCalibration.txt");
+        key(VK_TAB);require(VrOptions::RightPage(),"empty right hand");
+        key(VK_RIGHT);key(VK_TAB);key(VK_UP);key(VK_LEFT);VrOptions::Update();
+        {
+            std::ifstream empty(dir/L"RightHandCalibration.txt"),held(dir/L"RightGripCalibration.txt");
+            int angle,x,y,z,h,v,d;
+            require((empty>>angle) && angle>-10 && (held>>x>>y>>z>>h>>v>>d) &&
+                x==0 && y==0 && z==0 && h==0 && v==0 && d<-56,"right hand profiles independent");
+        }
+        std::filesystem::remove(dir/L"RightHandCalibration.txt");
+        std::filesystem::remove(dir/L"RightGripCalibration.txt");
         key(VK_TAB);require(!VrOptions::HandPage(),"return to options");
         key(VK_F7);require(!key('R'),"R released to gameplay");
         VrOptions::Shutdown();Runtime::enabled=false;

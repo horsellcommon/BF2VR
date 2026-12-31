@@ -22,7 +22,7 @@ namespace BF2VR {
 class BF2Service {
  public:
     static int Initialize();
-    static bool WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped);
+    static bool WeaponPoses(Matrix4& model,Matrix4& muzzle,uintptr_t& equipped,uintptr_t* player=nullptr);
     static bool HudAim(Vec2& output);
     static bool HudReprojection(float* rows);
     static int Uninitialize();

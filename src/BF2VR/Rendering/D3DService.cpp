@@ -206,7 +206,10 @@ bool ControllerOwnsWeapon(bool ready) {
         && !VrOptions::IsVisible() && AllowGameplayHudTransform();
     return input.Update(GetTickCount64(),desktop,controls,valid?&pose:nullptr);
 }
-Matrix4 leftMotion{};
+Matrix4 leftMotion{},rightMotion{};
+ShoulderSlot shoulder;
+float rightFocal=0;
+uint64_t imperialGloveUntil=0;
 float leftFocal=0;
 void UpdateLeftGlove() {
     leftFocal=0;
@@ -224,6 +227,10 @@ void UpdateWeaponMotion(bool ready) {
     if(GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState('R')&0x8000))
         ventUntil=GetTickCount64()+1400;
     barrelValid=false;
+    rightFocal=0;
+    const bool hadGlove=GetTickCount64()<imperialGloveUntil;
+    weaponProbe.stowed=false;
+    uintptr_t localPlayer=0;
 #ifdef BF2VR_DIAGNOSTICS
     const bool wasTracking=WeaponProbe::tracking;
 #endif
@@ -254,7 +261,7 @@ void UpdateWeaponMotion(bool ready) {
             if(profile>=0 && profile<GripProfiles::count &&
                (weaponMotion.pairMode&WeaponMotion::ControllerOrientation) &&
                (weaponMotion.pairMode&WeaponMotion::ModelGrip) &&
-               BF2Service::WeaponPoses(model,muzzle,barrelWeapon) && MakeWeaponRay(delta,model,muzzle,ray) && PreviewAim(ray,focal,barrelAim)) {
+               BF2Service::WeaponPoses(model,muzzle,barrelWeapon,&localPlayer) && MakeWeaponRay(delta,model,muzzle,ray) && PreviewAim(ray,focal,barrelAim)) {
                 barrelRevision=OpenXRService::poseRevision;
                 barrelEye=OpenXRService::RenderEye();
                 barrelRay=ray;barrelGrip=delta;barrelValid=true;
@@ -271,6 +278,23 @@ void UpdateWeaponMotion(bool ready) {
         }
     }
 #endif
+    shoulder.Begin(localPlayer);
+    const auto& squeezeRight=ActionsService::gripValue[1];
+    const auto& rightLocation=ActionsService::handLocations[1];
+    XrView raw{XR_TYPE_VIEW};raw.pose=rightLocation.pose;
+    const auto controller=fromOpenXR(raw);
+    const bool eligible=WeaponProbe::tracking && hadGlove && boreProfile.load()==26481 &&
+                        ValidRigid(controller) && AllowGameplayHudTransform();
+    if(shoulder.Update(eligible && squeezeRight.isActive && !VrOptions::IsVisible(),
+                       BF2Service::headCenterMatrix,controller.o,squeezeRight.currentState,GetTickCount64()))
+        Logging::Log(shoulder.equipped?"[HANDS] E-11 drawn":"[HANDS] E-11 stowed");
+    if(eligible){
+        rightMotion=WeaponProbe::RightMotion(BF2Service::viewMatrix,controller,Runtime::worldUnitsPerMeter.load());
+        rightFocal=1.f/std::tan(Runtime::cameraFov.load()*.00872664626f);
+        weaponProbe.stowed=!shoulder.equipped;
+        if(weaponProbe.stowed)barrelValid=false;
+    }
+    MenuInput::weaponStowed=weaponProbe.stowed;
     UpdateLeftGlove();
     const auto& leftGrip=ActionsService::gripValue[0];
     weaponMotion.support.Update(leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
@@ -279,7 +303,7 @@ void UpdateWeaponMotion(bool ready) {
     static VentTap tap;
     const auto& hands=ActionsService::handLocations;
     const auto point=[](const XrVector3f& v){return Vec4{v.x,v.y,v.z,1};};
-    if(tap.Update(leftFocal>0 && !weaponMotion.support.held &&
+    if(tap.Update(!weaponProbe.stowed && leftFocal>0 && !weaponMotion.support.held &&
                   !VrOptions::IsVisible() && leftGrip.isActive && GetTickCount64()>=ventUntil.load(),
                   leftGrip.currentState,point(hands[0].pose.position),point(hands[1].pose.position),
                   OpenXRService::xrFrameState.predictedDisplayTime))
@@ -656,7 +680,8 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         const bool hide=tracked || (Runtime::desktopAuditOnly && (section || WeaponProbe::hideArms));
         if((hide || nativeSquare) && WeaponProbe::MatchesLayout(context,
                 WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
-            if((section || (tracked && leftFocal>0)) && count==17346 && start==11736) {
+            if(tracked && count==17346 && start==11736)imperialGloveUntil=GetTickCount64()+150;
+            if((section || (tracked && (leftFocal>0 || rightFocal>0))) && count==17346 && start==11736) {
                 // Imperial Assault only. Read the index topology once,
                 // never copy the mesh to disk or modify the game's buffers.
                 static Microsoft::WRL::ComPtr<ID3D11Buffer> cached,grouped;
@@ -710,12 +735,20 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
                     if(tracked) {
                         // Measure the posed palm and draw with the same private palette.
                         const auto& squeeze=ActionsService::gripValue[0];
-                        if(weaponMotion.support.held)weaponProbe.SupportHand([&]{drawRange(split,0);});
+                        if(leftFocal<=0)weaponProbe.Run([&]{drawRange(split,0);},true);
+                        else if(weaponMotion.support.held)weaponProbe.SupportHand([&]{drawRange(split,0);});
                         else OpenGlove::Run(D3DService::pDevice,context,[&]{
-                            weaponProbe.TrackLeft([&]{drawRange(split,0);},leftMotion,leftFocal);
+                            weaponProbe.TrackPalm([&]{drawRange(split,0);},leftMotion,leftFocal);
                         },squeeze.isActive?squeeze.currentState:0.f);
-                        // Preserve non-local draws through the camera filter.
-                        weaponProbe.Run([&]{drawRange(count-split,split);},true);
+                        auto rightDraw=[&]{drawRange(count-split,split);};
+                        if(rightFocal<=0)weaponProbe.Run(rightDraw,true);
+                        else if(!weaponProbe.stowed)weaponProbe.EquippedHand(rightDraw);
+                        else {
+                            const auto& pressure=ActionsService::gripValue[1];
+                            OpenGlove::Run(D3DService::pDevice,context,[&]{
+                                weaponProbe.TrackPalm(rightDraw,rightMotion,rightFocal);
+                            },pressure.isActive?pressure.currentState:0.f,true);
+                        }
                     } else {
                         const float phase=float(GetTickCount64()%4000)*.00157079633f;
                         const float reach=.5f-.5f*std::cos(phase);

@@ -4,7 +4,7 @@
 namespace BF2VR {
 struct MenuInput {
     static constexpr ULONG_PTR questTag=0x42463256;
-    static inline std::atomic_bool desktopActivity=false;
+    static inline std::atomic_bool desktopActivity=false,weaponStowed=false;
     static void Initialize(HWND window);
     static void Shutdown();
     static void Configure(bool enabled,float scale);

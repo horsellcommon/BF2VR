@@ -110,15 +110,16 @@ void UpdateQuestGameplay(bool active) {
     if(down&&!pressed){triggerDown=GetTickCount64();fireSent=0;}
     pressed=down;
 #endif
-    const auto input=triggers.Update(active && (left.isActive || right.isActive),
+    const bool canShoot=active && !MenuInput::weaponStowed;
+    const auto input=triggers.Update(canShoot && (left.isActive || right.isActive),
         left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f);
 
     const auto now=GetTickCount64();
-    const bool tap=active && tapDeadline && now<=tapDeadline;
+    const bool tap=canShoot && tapDeadline && now<=tapDeadline;
     tapDeadline=0;
     if(tap)ventUntil=now+1400;
 
-    reloadKey.Update(active,tap);
+    reloadKey.Update(canShoot,tap);
     SetQuestAim(input.aim);
     const bool fire=input.fire;
     if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
