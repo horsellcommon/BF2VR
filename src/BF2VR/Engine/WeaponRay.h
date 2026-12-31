@@ -5,6 +5,35 @@
 #include <algorithm>
 #include <cstdint>
 namespace BF2VR {
+// OpenXR tracking space, metres. Detect a non-contact downward tap above
+// the right grip, independent of camera movement, wrist roll and world scale.
+struct VentTap {
+    Vec4 previous{},lastLeft{};
+    int64_t last=0,blockedUntil=0;
+    bool armed=false;
+    bool Update(bool enabled,float squeeze,Vec4 left,Vec4 right,int64_t now) {
+        const Vec4 p{left.x-right.x,left.y-right.y,left.z-right.z,0};
+        const float radius2=p.x*p.x+p.z*p.z;
+        if(!enabled || !(squeeze>=.65f) || !(radius2<.22f*.22f) ||
+           !(p.y>0 && p.y<.65f) || now<=0 || now<blockedUntil){
+            armed=false;last=0;return false;
+        }
+        if(now==last)return false;
+        const float dt=float(now-last)*1e-9f;
+        if(!last || dt<=0 || dt>.075f || std::abs(lastLeft.y-left.y)>5.f*dt ||
+           std::abs(previous.y-p.y)>6.f*dt)armed=false;
+        // Accept a diagonal stroke entering over the grip after crossing the top.
+        const bool crossed=armed && p.y<=.18f && radius2<=.115f*.115f;
+        const bool hit=crossed &&
+            lastLeft.y-left.y>=.25f*dt && previous.y-p.y>=.20f*dt;
+        if(crossed || p.y<=.09f)armed=false;
+        if(p.y>=.21f)armed=true;
+        previous=p;lastLeft=left;last=now;
+        if(hit)blockedUntil=now+650000000;
+        return hit;
+    }
+};
+
 // The final shot precedes automatic cooling. Only permit the local particle
 // filter after a burst, and leave the near tracer and flash interval alone.
 struct CoolingWindow {

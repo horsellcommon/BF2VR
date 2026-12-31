@@ -47,6 +47,7 @@ class QuestKey {
         event.ki.dwFlags=KEYEVENTF_SCANCODE|(down?0:KEYEVENTF_KEYUP);
         const bool sent=SendInput(1,&event,sizeof(event))==1;
         if(sent)held=down;
+        if(key=='R' && down)Logging::Log(sent?"[VENT] R sent":"[VENT] R rejected");
 #ifdef BF2VR_DIAGNOSTICS
         if(Runtime::questInputTrace && down)
             Logging::Log(std::format("[QUEST_INPUT] {} scan-code press {}",label,sent?"sent":"rejected"));
@@ -76,6 +77,7 @@ QuestAbilities abilities;
 QuestSprint sprintPress;
 QuestPress crouchPress,jumpPress;
 QuestTriggers triggers;
+ULONGLONG tapDeadline=0;
 QuestKey reloadKey('R',"Vent/reload");
 void SetQuestAim(bool aim);
 bool firing=false;
@@ -109,11 +111,14 @@ void UpdateQuestGameplay(bool active) {
     pressed=down;
 #endif
     const auto input=triggers.Update(active && (left.isActive || right.isActive),
-        left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f,GetTickCount64());
+        left.isActive?left.currentState:0.f,right.isActive?right.currentState:0.f);
 
-    if(active && input.reload)ventUntil=GetTickCount64()+1400;
+    const auto now=GetTickCount64();
+    const bool tap=active && tapDeadline && now<=tapDeadline;
+    tapDeadline=0;
+    if(tap)ventUntil=now+1400;
 
-    reloadKey.Update(active && left.isActive && right.isActive,input.reload);
+    reloadKey.Update(active,tap);
     SetQuestAim(input.aim);
     const bool fire=input.fire;
     if(fire!=firing && (!fire || (GetForegroundWindow()==window && !(GetAsyncKeyState(VK_LBUTTON)&0x8000)))) {
@@ -250,6 +255,11 @@ void MenuInput::Configure(bool value,float factor) {
     if(enabled.exchange(value)!=value)Logging::Log(value?"[MENU_INPUT] Scaled menus requested; waiting for verified pointer activity":"[MENU_INPUT] Native menu size/input restored");
 }
 #ifndef BF2VR_MENU_INPUT_TEST
+void MenuInput::RequestVent() {
+    // Consumed by the next gameplay input tick on the same Present thread.
+    tapDeadline=GetTickCount64()+120;
+    Logging::Log("[VENT] Left fist tap detected");
+}
 void MenuInput::UpdateQuestPointer() {
     UpdateQuestMenuAndAim();
     const auto& trigger=ActionsService::triggerValue[1];

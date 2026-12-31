@@ -15,6 +15,25 @@ void require(bool condition, const char* message) { if (!condition) throw std::r
 int main() {
     try {
         {
+            BF2VR::VentTap tap;
+            auto sample=[&](int ms,float y,float x=0,float squeeze=1,bool enabled=true,float right=0){
+                return tap.Update(enabled,squeeze,{x,y,0,1},{0,right,0,1},int64_t(ms)*1000000);
+            };
+            require(!sample(10,.25f) && !sample(40,.20f) && sample(70,.16f),"air tap vents");
+            require(!sample(70,.16f) && !sample(100,.25f) && !sample(130,.16f),"no duplicate or bounce");
+            require(!sample(900,.25f) && !sample(930,.16f,.12f),"off-axis miss");
+            require(!sample(960,.25f) && !sample(990,.16f,0,.3f),"open palm ignored");
+            require(!sample(1020,.25f) && !sample(1050,.20f,0,1,false) && !sample(1080,.16f),"lost tracking cancels");
+            require(!sample(1110,.25f) && !sample(1140,.25f,0,1,true,.09f),"raising right hand alone ignored");
+            require(!sample(1170,.25f) && !sample(1300,.16f),"stale frame ignored");
+            require(!sample(1330,.25f) && !sample(1360,.181f) && !sample(1390,.176f),"slow placement ignored");
+            require(!sample(1420,.25f) && sample(1450,.16f),"rearm after lifting");
+            BF2VR::CoolingWindow cooling;
+            for(auto ms:{2000,2100,2200})cooling.Shot(1,ms);
+            require(cooling.Active(1,2400) && !sample(2400,.22f,.18f,.7f) &&
+                !sample(2430,.17f,.14f,.7f) && sample(2460,.14f,.09f,.7f),"diagonal tap during burst VFX window");
+        }
+        {
             BF2VR::WeaponInput input;
             BF2VR::WeaponInput::Pose grip{0,0,0,0,0,0,1};
             require(input.Update(0,false,false,&grip),"initial tracking");
@@ -45,31 +64,23 @@ int main() {
 #endif
         for(bool leftFirst:{true,false}) {
             BF2VR::QuestTriggers triggers;
-            auto tick=[&](int mask,uint64_t t){return triggers.Update(true,mask&1?1.f:0.f,mask&2?1.f:0.f,t);};
+            auto tick=[&](int mask){return triggers.Update(true,mask&1?1.f:0.f,mask&2?1.f:0.f);};
             int first=leftFirst?1:2;
-            require(!tick(3,0).reload,"held triggers at startup ignored");
-            tick(0,1);
-            auto pending=tick(first,10);
-            require(!pending.aim && !pending.fire,"no shot before chord");
-            auto vent=tick(3,60);
-            require(vent.reload && !vent.fire && !vent.aim,"vent in either order");
-            require(!tick(3,120).reload,"no repeated reload");
-            auto release=tick(first,140);
-            require(!release.aim && !release.fire && !tick(3,155).reload,"both must release");
-            tick(0,160);
-            require(tick(3,170).reload,"same-frame vent");
-            tick(0,180);tick(first,190);
-            auto tap=tick(0,210);
-            require(tap.aim==leftFirst && tap.fire!=leftFirst,"short tap preserved");
-            tick(first,220);
-            auto normal=tick(3,271);
-            require(normal.aim && normal.fire && !normal.reload,"staggered aim and fire");
-            triggers.Update(false,0,0,300);
-            require(!tick(3,310).reload,"no reload returning from F7");
-            tick(0,320);tick(first,330);
-            auto held=tick(first,390);
-            require(held.aim==leftFirst && held.fire!=leftFirst,"normal trigger hold");
-            require(!tick(3,400).reload,"adding fire while aiming never reloads");
+            auto startup=tick(3);
+            require(!startup.aim && !startup.fire,"ignore held triggers at startup");
+            tick(0);
+            auto single=tick(first);
+            require(single.aim==leftFirst && single.fire!=leftFirst,"immediate trigger press");
+            auto both=tick(3);
+            require(both.aim && both.fire,"independent triggers in either order");
+            auto release=tick(0);
+            require(!release.aim && !release.fire,"immediate release");
+            both=tick(3);
+            require(both.aim && both.fire,"simultaneous aim and fire");
+            require(triggers.Update(true,.45f,.4f).fire,"trigger hysteresis");
+            triggers.Update(false,0,0);
+            require(!tick(3).fire,"no shot returning from F7");
+            for(int i=0;i<5;++i)require(!tick(0).fire && tick(2).fire,"rapid fire taps");
         }
         BF2VR::QuestWalk walk;
         walk.Update(true,-.7f,.8f);require(walk.x==-1 && walk.y==1,"diagonal walking");

@@ -276,6 +276,14 @@ void UpdateWeaponMotion(bool ready) {
     weaponMotion.support.Update(leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
         boreProfile.load()==26481 && barrelValid,leftGrip.currentState,barrelGrip,leftMotion,
         Runtime::worldUnitsPerMeter.load());
+    static VentTap tap;
+    const auto& hands=ActionsService::handLocations;
+    const auto point=[](const XrVector3f& v){return Vec4{v.x,v.y,v.z,1};};
+    if(tap.Update(leftFocal>0 && !weaponMotion.support.held &&
+                  !VrOptions::IsVisible() && leftGrip.isActive && GetTickCount64()>=ventUntil.load(),
+                  leftGrip.currentState,point(hands[0].pose.position),point(hands[1].pose.position),
+                  OpenXRService::xrFrameState.predictedDisplayTime))
+        MenuInput::RequestVent();
     hideGameReticle=barrelValid;
     automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
     BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
