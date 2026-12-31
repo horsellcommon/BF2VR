@@ -229,6 +229,7 @@ bool OpenXRService::PrepareDraw() {
 #ifdef BF2VR_DIAGNOSTICS
             if(VrOptions::WeaponPage())hud.pose.position={-.44f,.22f,-1.15f};
 #endif
+            if(VrOptions::HandPage())hud.pose.position={.44f,.22f,-1.15f};
             hud.size={.86f,.86f*VrOptions::Height/VrOptions::Width};
             hud.subImage.imageRect.extent={panelWidth,panelHeight};
         }

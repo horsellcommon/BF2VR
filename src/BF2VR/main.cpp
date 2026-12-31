@@ -187,7 +187,7 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     bool requested=false;
     const bool autoSquare=GetFileAttributesW((folder/L"KeepWindowSize.flag").c_str())==INVALID_FILE_ATTRIBUTES;
 #ifdef BF2VR_DIAGNOSTICS
-    bool partsKeyDown=false,shiftKeyDown=false;
+    bool partsKeyDown=false,shiftKeyDown=false,sectionKeyDown=false;
     ULONGLONG traceStart=0;
     auto saveTrace=[&] {
         BF2Service::SavePoseTrace(folder/(L"PoseTrace-"+std::to_wstring(traceStart)+L".csv"));
@@ -197,6 +197,20 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
 #ifdef BF2VR_DIAGNOSTICS
         if(Runtime::desktopAuditOnly && GetForegroundWindow()==D3DService::gameWindow) {
+            static bool wasF6=false;
+            const bool f6=(GetAsyncKeyState(VK_F6)&0x8000)!=0;
+            if(f6 && !wasF6) {
+                OpenGlove::mode=OpenGlove::mode.load()?0:1;
+                Logging::Log(std::format("[HANDS] Bind pose {}",OpenGlove::mode.load()));
+            }
+            wasF6=f6;
+            const bool sectionKey=(GetAsyncKeyState(VK_F11)&0x8000)!=0;
+            if(sectionKey && !sectionKeyDown) {
+                const unsigned mode=WeaponProbe::armSelection.load()?0u:1u;
+                WeaponProbe::armSelection=mode;
+                Logging::Log(std::format("[HANDS] Left motion {} (0 = native)",mode));
+            }
+            sectionKeyDown=sectionKey;
             const bool stock=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
             const bool modified=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
             if(!partsKeyDown && stock!=modified)

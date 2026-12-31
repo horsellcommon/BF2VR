@@ -31,7 +31,7 @@ void ReleaseQuestClick() {
     pointerDown=false;
 }
 #ifndef BF2VR_MENU_INPUT_TEST
-QuestPress pausePress;
+
 QuestHold perspectiveHold;
 bool aimDown=false;
 class QuestKey {
@@ -67,7 +67,7 @@ public:
         }
     }
 };
-QuestKey pauseKey(VK_ESCAPE,"Escape"),perspectiveKey('C',"Perspective");
+QuestKey perspectiveKey('C',"Perspective");
 QuestKey forwardKey('W',"Forward"),backKey('S',"Back"),leftKey('A',"Left"),rightKey('D',"Right");
 QuestKey jumpKey(VK_SPACE,"Jump"),sprintKey(VK_LSHIFT,"Sprint"),crouchKey('X',"Crouch");
 QuestKey leftAbility('Q',"Left ability"),rightAbility('F',"Right ability"),middleAbility('E',"Middle ability");
@@ -145,14 +145,12 @@ void SetQuestAim(bool aim) {
 void UpdateQuestMenuAndAim() {
     const bool active=Runtime::enabled && OpenXRService::xrFocused &&
         window && GetForegroundWindow()==window && !VrOptions::IsVisible();
-    const auto& grip=ActionsService::gripValue[0];
-    const bool pause=pausePress.Update(active && grip.isActive,grip.currentState>.8f);
+    // Left squeeze is reserved for the tracked glove.
     CURSORINFO cursor{sizeof(CURSORINFO)};
     const bool gameplay=active && GetCursorInfo(&cursor) && !(cursor.flags&CURSOR_SHOWING);
-    UpdateQuestGameplay(gameplay && !pause);
-    pauseKey.Update(active,pause);
+    UpdateQuestGameplay(gameplay);
     const auto& rightClick=ActionsService::stickClick[1];
-    const bool perspective=perspectiveHold.Update(gameplay && !pause && rightClick.isActive,
+    const bool perspective=perspectiveHold.Update(gameplay && rightClick.isActive,
         rightClick.currentState!=XR_FALSE);
     perspectiveKey.Hold(perspective);
 }
@@ -236,8 +234,8 @@ void MenuInput::Initialize(HWND h) {
 void MenuInput::Shutdown() {
 #ifndef BF2VR_MENU_INPUT_TEST
     UpdateQuestGameplay(false);
-    pauseKey.Update(false,false);perspectiveKey.Hold(false);
-    pausePress.Update(false,false);perspectiveHold.Update(false,false);
+    perspectiveKey.Hold(false);
+    perspectiveHold.Update(false,false);
 #endif
     ReleaseQuestClick();questPointer.Reset();pointerOwner.Reset();
     enabled=false;visual=false;ready=false;

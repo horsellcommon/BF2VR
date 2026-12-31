@@ -28,7 +28,7 @@ constexpr std::array options{
 constexpr std::array effectLabels{L"Local reflections",L"Screen-space ray tracing",L"Motion blur",
     L"TAA rejection factor",L"Lens distortion",L"Depth of field blur",L"Sky lighting",L"Outdoor lighting",L"Post-process AA"};
 static_assert(effectLabels.size()==std::size(Runtime::effects));
-std::atomic_int page=0;
+
 constexpr std::array gripLabels{L"Left / Right",L"Down / Up",L"Back / Forward",
     L"Pitch down / up",L"Yaw left / right",L"Roll left / right"};
 constexpr std::array factions{L"Empire",L"Republic",L"Separatists",L"Rebels",L"First Order",L"Resistance"};
@@ -41,6 +41,9 @@ bool Available(int i) {
 constexpr UINT width=VrOptions::Width,height=VrOptions::Height;
 std::filesystem::path folder;
 std::atomic_bool visible=false;
+std::atomic_int page=0;
+constexpr std::array handLabels{L"Pitch",L"Yaw",L"Roll",L"Left / Right",L"Down / Up",L"Back / Forward"};
+std::atomic_int handSave=0;
 struct Adjustment {int row=-1;int delta=0;}; // zero delta restores the selected default
 std::atomic<Adjustment> adjustment{Adjustment{}};
 std::atomic_int selected=0;
@@ -62,23 +65,24 @@ float Value(int row) {
     }
 }
 bool RefreshTexture(ID3D11DeviceContext* context,int row) {
-#ifdef BF2VR_DIAGNOSTICS
     const int current=page.load();
+    const bool hand=current==3;
+#ifdef BF2VR_DIAGNOSTICS
     const bool effects=current==2,weapon=current==1;
     const int id=GripProfiles::active.load();
     const auto trim=GripProfiles::Read(id);
     std::array<std::wstring,effectLabels.size()> lines;
-    const int count=static_cast<int>(weapon?gripLabels.size():effects?effectLabels.size():options.size());
+    const int count=static_cast<int>(hand?handLabels.size():weapon?gripLabels.size():effects?effectLabels.size():options.size());
 #else
     std::array<std::wstring,options.size()> lines;
-    constexpr int count=static_cast<int>(options.size());
+    const int count=static_cast<int>(hand?handLabels.size():options.size());
 #endif
     const int spacing=392/count;
     row=std::clamp(row,0,count-1);
     std::wstring text;
-    const wchar_t* title=L"BF2VR OPTIONS";
+    const wchar_t* title=L"BF2VR OPTIONS    [Tab] Left hand";
 #ifdef BF2VR_DIAGNOSTICS
-    title=effects ? L"BF2VR EFFECTS    [Tab] Options" : L"BF2VR OPTIONS    [Tab] Weapon";
+    title=effects ? L"BF2VR EFFECTS    [Tab] Left hand" : L"BF2VR OPTIONS    [Tab] Weapon";
     std::wstring heading;
     if(weapon) {
         if(const auto* name=GripProfiles::WeaponName(id))heading=name;
@@ -89,7 +93,16 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
         title=heading.c_str();text+=heading;
     }
 #endif
+    if(hand) {
+        title=handSave<0?L"LEFT HAND    Save failed":L"LEFT HAND    [Tab] Options";
+        text+=title;
+    }
     for(int i=0;i<count;++i) {
+        if(hand) {
+            lines[i]=i<3 ? std::format(L"{}     {:+d} degrees",handLabels[i],LeftGloveTrim::degrees[i].load())
+                         : std::format(L"{}     {:+.1f} cm",handLabels[i],LeftGloveTrim::millimetres[i-3].load()*.1f);
+            text+=lines[i];continue;
+        }
 #ifdef BF2VR_DIAGNOSTICS
         if(weapon) {
             std::wstring value=L"Equip a tracked blaster";
@@ -170,6 +183,14 @@ bool RefreshTexture(ID3D11DeviceContext* context,int row) {
 
 void VrOptions::Initialize(const std::filesystem::path& directory) {
     folder=directory;
+    std::ifstream in(folder/L"LeftHandCalibration.txt");
+    for(int i=0;i<6;++i) {
+        auto& axis=i<3?LeftGloveTrim::degrees[i]:LeftGloveTrim::millimetres[i-3];
+        const int limit=i<3?180:300;
+        int value=0;
+        axis=(in>>value)?std::clamp(value,-limit,limit):LeftGloveTrim::defaults[i];
+    }
+    handSave=0;
 
     GripProfiles::Load(folder/L"WeaponOffsets.txt");
 
@@ -182,14 +203,29 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
         return true;
     }
     if(!visible)return false;
-#ifdef BF2VR_DIAGNOSTICS
     if(key==VK_TAB) {
         if(message==WM_KEYDOWN && !(flags&(1ll<<30))) {
-            page=(page.load()+1)%3;
+#ifdef BF2VR_DIAGNOSTICS
+            page=(page.load()+1)%4;
+#else
+            page=page==3?0:3;
+#endif
             selected=0;
         }
         return true;
     }
+    if(page==3 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
+        if(message==WM_KEYDOWN && key!=VK_RETURN) {
+            const int row=std::clamp(selected.load(),0,5);
+            auto& value=row<3?LeftGloveTrim::degrees[row]:LeftGloveTrim::millimetres[row-3];
+            const int limit=row<3?180:300;
+            int step=(GetKeyState(VK_SHIFT)&0x8000)?5:1;
+            value=key=='R'?LeftGloveTrim::defaults[row]:std::clamp(value.load()+(key==VK_LEFT?-step:step),-limit,limit);
+            handSave=1;
+        }
+        return true;
+    }
+#ifdef BF2VR_DIAGNOSTICS
     if(page==1 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
         if(message==WM_KEYDOWN && key!=VK_RETURN)
             GripProfiles::Adjust(GripProfiles::active,selected,key=='R'?0:key==VK_LEFT?-1:1);
@@ -218,6 +254,7 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     if(page==1)count=static_cast<int>(gripLabels.size());
     if(page==2)count=static_cast<int>(effectLabels.size());
 #endif
+    if(page==3)count=static_cast<int>(handLabels.size());
     if(key==VK_UP || key==VK_DOWN)
         selected=(row+count+(key==VK_UP?-1:1))%count;
     else if(key==VK_RETURN && row==7)recenter=true;
@@ -229,9 +266,24 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
 #ifdef BF2VR_DIAGNOSTICS
 bool VrOptions::WeaponPage() {return page==1;}
 #endif
+bool VrOptions::HandPage() {return page==3;}
 bool VrOptions::IsVisible() {return visible;}
 
+static void SaveHand() {
+    int pending=1;
+    if(!handSave.compare_exchange_strong(pending,0))return;
+    const auto path=folder/L"LeftHandCalibration.txt";
+    auto tmp=path;tmp+=L".tmp";
+    std::ofstream out(tmp);
+    for(auto& angle:LeftGloveTrim::degrees)out<<angle.load()<<' ';
+    for(auto& mm:LeftGloveTrim::millimetres)out<<mm.load()<<' ';
+    out.close();
+    if(!out || !MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) {
+        pending=0;handSave.compare_exchange_strong(pending,-1);
+    }
+}
 bool VrOptions::Update() {
+    SaveHand();
 #ifdef BF2VR_DIAGNOSTICS
     if(GripProfiles::status==1)GripProfiles::Save(folder/L"WeaponOffsets.txt");
 #endif
@@ -288,8 +340,8 @@ bool VrOptions::Draw(ID3D11Device* device,ID3D11DeviceContext* context,
     }
 }
 void VrOptions::Shutdown() {
+    SaveHand();page=0;selected=0;
 #ifdef BF2VR_DIAGNOSTICS
-    page=0;selected=0;
     Runtime::taaPercent=100;
     for(int i=0;i<static_cast<int>(effectLabels.size());++i)Runtime::effects[i]=Runtime::defaultEffect(i);
 #endif

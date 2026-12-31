@@ -42,9 +42,9 @@
 #include <HudStartup.h>
 #ifdef BF2VR_DIAGNOSTICS
 #include <MarkerCameraAudit.h>
-#include <MarkerGeometryAudit.h>
 #include "FlashTrace.h"
 #endif
+#include <MarkerGeometryAudit.h>
 #include <WeaponProbe.h>
 #include <DirectXPackedVector.h>
 #include <WeaponRay.h>
@@ -206,6 +206,20 @@ bool ControllerOwnsWeapon(bool ready) {
         && !VrOptions::IsVisible() && AllowGameplayHudTransform();
     return input.Update(GetTickCount64(),desktop,controls,valid?&pose:nullptr);
 }
+Matrix4 leftMotion{};
+float leftFocal=0;
+void UpdateLeftGlove() {
+    leftFocal=0;
+    const auto& hand=ActionsService::handLocations[0];
+    constexpr auto flags=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    if(!WeaponProbe::tracking || !ActionsService::handValid[0] || (hand.locationFlags&flags)!=flags ||
+       (VrOptions::IsVisible() && !VrOptions::HandPage()) || !AllowGameplayHudTransform())return;
+    XrView view{XR_TYPE_VIEW};view.pose=hand.pose;
+    const auto grip=fromOpenXR(view);
+    if(!ValidRigid(grip) || !ValidRigid(BF2Service::viewMatrix))return;
+    leftMotion=WeaponProbe::LeftMotion(BF2Service::viewMatrix,grip,Runtime::worldUnitsPerMeter.load());
+    if(ValidRigid(leftMotion))leftFocal=1.f/std::tan(Runtime::cameraFov.load()*.00872664626f);
+}
 void UpdateWeaponMotion(bool ready) {
     if(GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState('R')&0x8000))
         ventUntil=GetTickCount64()+1400;
@@ -257,6 +271,11 @@ void UpdateWeaponMotion(bool ready) {
         }
     }
 #endif
+    UpdateLeftGlove();
+    const auto& leftGrip=ActionsService::gripValue[0];
+    weaponMotion.support.Update(leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
+        boreProfile.load()==26481 && barrelValid,leftGrip.currentState,barrelGrip,leftMotion,
+        Runtime::worldUnitsPerMeter.load());
     hideGameReticle=barrelValid;
     automaticCooling=barrelValid && BF2Service::CoolingActive(barrelWeapon);
     BF2Service::PrepareFlashGrip(barrelValid?barrelWeapon:0,barrelGrip);
@@ -556,7 +575,7 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
 #ifdef BF2VR_DIAGNOSTICS
     if(rotation.active.load(std::memory_order_relaxed))
         (context==D3DService::pContext?rotation.draws:rotation.deferred).fetch_add(1,std::memory_order_relaxed);
-    FlashTrace::Draw(context,kind,count,instances,start,base,first);
+    FlashTrace::Draw(context,context==D3DService::pContext,kind,count,instances,start,base,first);
 #endif
     if(kind==2 && FlashAnchor::Matches(count,true) &&
        (count>=96 || (count<=54 && boreProfile.load()==23106) || (!automaticCooling && GetTickCount64()>=ventUntil.load())) && instances==1 && !base && !first &&
@@ -620,9 +639,87 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     const bool nativeSquare=!tracked && !Runtime::desktopAuditOnly && squareBackbuffer &&
                             WeaponProbe::requested && Runtime::enabled;
     if(context==D3DService::pContext && (kind==1 || kind==2) && instances==1 && !base && !first) {
-        const bool hide=tracked || (Runtime::desktopAuditOnly && WeaponProbe::hideArms);
+#ifdef BF2VR_DIAGNOSTICS
+        if(Runtime::desktopAuditOnly && count==17346 && start==11736 && OpenGlove::mode &&
+           WeaponProbe::MatchesLayout(context,52,DXGI_FORMAT_R10G10B10A2_UNORM))
+            {OpenGlove::Run(D3DService::pDevice,context,original);return;}
+#endif
+        const unsigned section=Runtime::desktopAuditOnly?WeaponProbe::armSelection.load():0;
+        const bool hide=tracked || (Runtime::desktopAuditOnly && (section || WeaponProbe::hideArms));
         if((hide || nativeSquare) && WeaponProbe::MatchesLayout(context,
                 WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
+            if((section || (tracked && leftFocal>0)) && count==17346 && start==11736) {
+                // Imperial Assault only. Read the index topology once,
+                // never copy the mesh to disk or modify the game's buffers.
+                static Microsoft::WRL::ComPtr<ID3D11Buffer> cached,grouped;
+                static UINT cachedOffset=0,split=0;
+                Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
+                DXGI_FORMAT format{};UINT offset=0;
+                context->IAGetIndexBuffer(&ib,&format,&offset);
+                if(ib && format==DXGI_FORMAT_R16_UINT && !(offset%2)) {
+                    if(ib.Get()!=cached.Get() || offset!=cachedOffset) {
+                        cached=ib;cachedOffset=offset;split=0;grouped.Reset();
+                        std::vector<unsigned char> bytes;
+                        unsigned components=0;
+                        const auto hr=MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,ib.Get(),bytes);
+                        if(SUCCEEDED(hr) && bytes.size()>=size_t(offset)+2ull*(start+count)) {
+                            std::vector<unsigned short> indices(count);
+                            memcpy(indices.data(),bytes.data()+offset+2*start,2*count);
+                            Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+                            UINT stride=0,vo=0;
+                            context->IAGetVertexBuffers(0,1,&vb,&stride,&vo);
+                            std::vector<Vec4> positions;
+                            if(stride==52 && SUCCEEDED(MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,vb.Get(),bytes))){
+                                positions.resize(size_t(*std::max_element(indices.begin(),indices.end()))+1);
+                                for(auto id:indices){
+                                    const size_t pos=vo+size_t(id)*stride;
+                                    if(pos+8>bytes.size()){positions.clear();break;}
+                                    unsigned short packed[4];memcpy(packed,bytes.data()+pos,8);
+                                    using DirectX::PackedVector::XMConvertHalfToFloat;
+                                    auto& v=positions[id];
+                                    v={XMConvertHalfToFloat(packed[0]),XMConvertHalfToFloat(packed[1]),XMConvertHalfToFloat(packed[2]),1};
+                                    if(!(fabs(v.x)<4 && fabs(v.y)<4 && fabs(v.z)<4)){positions.clear();break;}
+                                }
+                            }
+                            unsigned moved=0;
+                            split=WeaponProbe::GroupHands(indices,components,&positions,&moved);
+                            Logging::Log(std::format("[HANDS] position slots={} reassigned pieces={}",positions.size(),moved));
+                            if(split){
+                                D3D11_BUFFER_DESC desc{};desc.ByteWidth=2*count;
+                                desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
+                                D3D11_SUBRESOURCE_DATA data{indices.data(),0,0};
+                                if(FAILED(D3DService::pDevice->CreateBuffer(&desc,&data,&grouped)))split=0;
+                            }
+                        }
+                        Logging::Log(std::format("[HANDS] read={} components={} first={} second={}",hr,components,split,count-split));
+                    }
+                    if(!grouped || split!=8673){if(tracked)weaponProbe.Run(original,true);else original();return;}
+                    auto drawRange=[&](UINT n,UINT at){
+                        if(kind==2)context->DrawIndexedInstanced(n,1,at,0,0);
+                        else context->DrawIndexed(n,at,0);
+                    };
+                    context->IASetIndexBuffer(grouped.Get(),format,0);
+                    if(tracked) {
+                        // Measure the posed palm and draw with the same private palette.
+                        const auto& squeeze=ActionsService::gripValue[0];
+                        if(weaponMotion.support.held)weaponProbe.SupportHand([&]{drawRange(split,0);});
+                        else OpenGlove::Run(D3DService::pDevice,context,[&]{
+                            weaponProbe.TrackLeft([&]{drawRange(split,0);},leftMotion,leftFocal);
+                        },squeeze.isActive?squeeze.currentState:0.f);
+                        // Preserve non-local draws through the camera filter.
+                        weaponProbe.Run([&]{drawRange(count-split,split);},true);
+                    } else {
+                        const float phase=float(GetTickCount64()%4000)*.00157079633f;
+                        const float reach=.5f-.5f*std::cos(phase);
+                        weaponProbe.PreviewLeft([&]{drawRange(split,0);},-.11f*reach,.06f*reach);
+                        drawRange(count-split,split);
+                    }
+                    context->IASetIndexBuffer(ib.Get(),format,offset);
+                    return;
+                }
+            }
+            if(section && (count==11736 && !start)) {weaponProbe.Run(original,true);return;}
+            if(section){original();return;}
             if(hide)weaponProbe.Run(original,true);
             else weaponProbe.NativeSquare(original,true);
             return;

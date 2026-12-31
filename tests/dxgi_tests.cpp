@@ -262,8 +262,24 @@ int main() {
         require(world.aaDisocclusionFactor==.5f,"TAA slider retains game value");
         key(VK_TAB);
 #else
-        require(!key(VK_TAB),"no experimental effects page");
+        key(VK_TAB);
 #endif
+        require(VrOptions::HandPage(),"glove calibration page");
+        key(VK_RIGHT);key(VK_DOWN);key(VK_LEFT);key('R');VrOptions::Update();
+        {
+            std::ifstream in(dir/L"LeftHandCalibration.txt");
+            int x,y,z;
+            require((in>>x>>y>>z) && x>-10 && y==0 && z==101,"hand trim saved and reset per axis");
+        }
+        key(VK_DOWN);key(VK_DOWN);key(VK_LEFT);
+        key(VK_DOWN);key(VK_RIGHT);key(VK_DOWN);key(VK_RIGHT);VrOptions::Update();
+        {
+            std::ifstream in(dir/L"LeftHandCalibration.txt");
+            int x,y,z,h,v,d;
+            require((in>>x>>y>>z>>h>>v>>d) && x>-10 && h<1 && v>-19 && d>2,"hand translation axes");
+        }
+        std::filesystem::remove(dir/L"LeftHandCalibration.txt");
+        key(VK_TAB);require(!VrOptions::HandPage(),"return to options");
         key(VK_F7);require(!key('R'),"R released to gameplay");
         VrOptions::Shutdown();Runtime::enabled=false;
         for(auto name:names)if(name)std::filesystem::remove(dir/name);

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <array>
+#include <vector>
 #include <mutex>
 #include <istream>
 #include <fstream>
@@ -14,6 +15,139 @@
 #include <DirectXMath.h>
 
 namespace BF2VR {
+// Use the wrist transform for the Imperial glove's bind-pose fingers.
+struct OpenGlove {
+#ifdef BF2VR_DIAGNOSTICS
+    static inline std::atomic_uint mode{};
+#endif
+    using Pose=std::array<DirectX::XMFLOAT3X4,24>;
+    // Local joint pivots and axis-angle vectors fitted to the Imperial activation gesture.
+    static Pose Curl(float pressure) {
+        using namespace DirectX;
+        struct Joint {int parent;float x,y,z,rx,ry,rz;};
+        static constexpr Joint joints[]{
+            {-1,0.466272f,1.102614f,0.239640f,-0.058372f,-0.027694f,0.036080f},
+            {0,0.527800f,1.072285f,0.279748f,0.621298f,-0.177924f,-0.727691f},
+            {1,0.536547f,1.033420f,0.298737f,0.398003f,-0.068067f,-0.406946f},
+            {2,0.534669f,1.003074f,0.301976f,0.632589f,-0.108186f,-0.646802f},
+            {3,0.000000f,-0.000000f,0.000000f,-0.000000f,0.000000f,-0.000000f},
+            {-1,0.463400f,1.089747f,0.246938f,-0.093697f,-0.065813f,0.075901f},
+            {5,0.535367f,1.073080f,0.270769f,0.369516f,-0.378840f,-0.819838f},
+            {6,0.539797f,1.033451f,0.287090f,0.257493f,-0.027107f,-0.475201f},
+            {7,0.538634f,1.012490f,0.287656f,0.384322f,-0.040458f,-0.709263f},
+            {8,0.000000f,0.000000f,-0.000000f,-0.000000f,-0.000000f,0.000000f},
+            {-1,0.465810f,1.070713f,0.224489f,0.039989f,0.107579f,0.010133f},
+            {10,0.517127f,1.083636f,0.298144f,0.577238f,0.010297f,-0.158491f},
+            {11,0.525623f,1.035929f,0.318853f,1.093393f,-0.420699f,-0.470828f},
+            {12,0.519643f,1.011162f,0.327096f,0.532426f,-0.204859f,-0.229269f},
+            {13,0.000000f,0.000000f,-0.000000f,-0.000000f,-0.000000f,0.000000f},
+            {-1,0.474508f,1.060232f,0.214385f,0.003107f,-0.095025f,-0.019466f},
+            {15,0.457090f,1.101248f,0.278042f,0.216321f,0.179614f,0.278633f},
+            {16,0.444988f,1.071325f,0.303338f,0.713096f,0.617052f,0.995900f},
+            {17,0.000000f,0.000000f,-0.000000f,0.000000f,0.000000f,0.000000f},
+            {-1,0.503663f,1.084793f,0.205738f,-0.014450f,0.033382f,0.019499f},
+            {19,0.526511f,1.075150f,0.285691f,0.634276f,-0.159490f,-0.411795f},
+            {20,0.533286f,1.033922f,0.307658f,0.761477f,-0.280464f,-0.590591f},
+            {21,0.528977f,1.003335f,0.316629f,0.677857f,-0.249666f,-0.525736f},
+            {22,-0.000000f,-0.000000f,0.000000f,0.000000f,-0.000000f,-0.000000f},
+        };
+        const float amount=std::isfinite(pressure)?std::clamp((pressure-.04f)/.92f,0.f,1.f):0.f;
+        XMMATRIX chain[24];
+        Pose pose{};
+        for(int i=0;i<24;++i){
+            const auto& j=joints[i];
+            auto axis=XMVectorSet(j.rx,j.ry,j.rz,0);
+            float angle=XMVectorGetX(XMVector3Length(axis));
+            auto local=XMMatrixIdentity();
+            if(angle>0 && amount>0)
+                local=XMMatrixTranslation(-j.x,-j.y,-j.z)*XMMatrixRotationAxis(axis,angle*amount)*XMMatrixTranslation(j.x,j.y,j.z);
+            chain[i]=j.parent<0?local:local*chain[j.parent];
+            XMStoreFloat3x4(&pose[i],chain[i]);
+        }
+        return pose;
+    }
+    template<class Draw> static void Run(ID3D11Device* device,ID3D11DeviceContext* ctx,Draw&& draw,float pressure=0) {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ID3D11ShaderResourceView> instance,palette;
+        ctx->VSGetShaderResources(0,1,&instance);ctx->VSGetShaderResources(2,1,&palette);
+        if(!instance || !palette){draw();return;}
+        D3D11_SHADER_RESOURCE_VIEW_DESC a{},b{};
+        instance->GetDesc(&a);palette->GetDesc(&b);
+        if(a.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER || a.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT ||
+           a.Buffer.NumElements<13 || b.ViewDimension!=D3D11_SRV_DIMENSION_BUFFER || b.Format!=DXGI_FORMAT_UNKNOWN ||
+           b.Buffer.NumElements<186 || b.Buffer.NumElements>524288){draw();return;}
+        ComPtr<ID3D11Resource> pr;
+        palette->GetResource(&pr);
+        ComPtr<ID3D11Buffer> src;
+        if(FAILED(pr.As(&src))){draw();return;}
+        D3D11_BUFFER_DESC d{};src->GetDesc(&d);
+        if(d.StructureByteStride!=16){draw();return;}
+        static ComPtr<ID3D11Buffer> copy;
+        static ComPtr<ID3D11ShaderResourceView> view;
+        static ComPtr<ID3D11ComputeShader> shader;
+        static ComPtr<ID3D11UnorderedAccessView> target;
+        static ComPtr<ID3D11Buffer> fingers;
+        if(!fingers){
+            D3D11_BUFFER_DESC desc{};desc.ByteWidth=sizeof(Pose);desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            if(FAILED(device->CreateBuffer(&desc,nullptr,&fingers))){draw();return;}
+        }
+        static UINT capacity=0;
+        if(!shader){
+            const char code[]=R"(
+Buffer<float4> instanceData:register(t0);
+StructuredBuffer<float4> bones:register(t1);
+RWStructuredBuffer<float4> result:register(u0);
+cbuffer Fingers:register(b0){float4 joint[72];};
+[numthreads(72,1,1)]
+void CS(uint i:SV_GroupIndex){
+    uint n,stride;bones.GetDimensions(n,stride);
+    uint base=asuint(instanceData[12].x);
+    if(base>n-186)return;
+    float4 wrist=bones[base+37*3+i%3];
+    uint k=(i/3)*3;
+    result[base+38*3+i]=wrist.x*joint[k]+wrist.y*joint[k+1]+wrist.z*joint[k+2]+float4(0,0,0,wrist.w);
+})";
+            ComPtr<ID3DBlob> blob;
+            if(FAILED(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"CS","cs_5_0",0,0,&blob,nullptr)) ||
+               FAILED(device->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader))){draw();return;}
+        }
+        if(!view || !target || capacity!=b.Buffer.NumElements){
+            capacity=b.Buffer.NumElements;
+            view.Reset();target.Reset();copy.Reset();
+            D3D11_BUFFER_DESC desc{};desc.ByteWidth=capacity*16;desc.StructureByteStride=16;
+            desc.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
+            if(FAILED(device->CreateBuffer(&desc,nullptr,&copy)) ||
+               FAILED(device->CreateShaderResourceView(copy.Get(),nullptr,&view)) ||
+               FAILED(device->CreateUnorderedAccessView(copy.Get(),nullptr,&target))){draw();return;}
+        }
+        ComPtr<ID3D11DeviceContext1> c;
+        ComPtr<ID3D11Device1> dev;
+        static ComPtr<ID3DDeviceContextState> state;
+        if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c))) || FAILED(device->QueryInterface(IID_PPV_ARGS(&dev)))){draw();return;}
+        const auto level=device->GetFeatureLevel();D3D_FEATURE_LEVEL chosen{};
+        if(!state && FAILED(dev->CreateDeviceContextState(0,&level,1,D3D11_SDK_VERSION,__uuidof(ID3D11Device),&chosen,&state))){draw();return;}
+        ComPtr<ID3DDeviceContextState> old;
+        c->SwapDeviceContextState(state.Get(),&old);
+        UINT left=16*b.Buffer.FirstElement;
+        D3D11_BOX box{left,0,0,left+16*capacity,1,1};
+        c->CopySubresourceRegion(copy.Get(),0,0,0,0,src.Get(),0,&box);
+        ID3D11ShaderResourceView* inputs[]{instance.Get(),palette.Get()};
+        auto* uav=target.Get();
+        const Pose pose=Curl(pressure);
+        c->UpdateSubresource(fingers.Get(),0,nullptr,&pose,0,0);
+        auto* params=fingers.Get();c->CSSetConstantBuffers(0,1,&params);
+        c->CSSetShader(shader.Get(),nullptr,0);c->CSSetShaderResources(0,2,inputs);
+        c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);c->Dispatch(1,1,1);
+        inputs[0]=inputs[1]=nullptr;uav=nullptr;
+        c->CSSetUnorderedAccessViews(0,1,&uav,nullptr);c->CSSetShaderResources(0,2,inputs);
+        c->SwapDeviceContextState(old.Get(),nullptr);
+        auto* modified=view.Get();auto* native=palette.Get();
+        c->VSSetShaderResources(2,1,&modified);
+        draw();
+        c->VSSetShaderResources(2,1,&native);
+    }
+};
 #ifdef BF2VR_DIAGNOSTICS
 // Session-local desktop test. Never select a mesh by triangle count alone.
 struct VisibilityProbe {
@@ -174,11 +308,32 @@ struct GripProfiles {
         return fromOpenXR(v);
     }
 };
+struct LeftGloveTrim {
+    static constexpr int defaults[]{-10,0,101,1,-19,2};
+    static inline std::atomic_int degrees[3]{},millimetres[3]{};
+    static Matrix4 Apply(const Matrix4& grip) {
+        return ComposeRigid(grip,GripProfiles::Transform({
+            .001f*millimetres[0].load(),.001f*millimetres[1].load(),-.001f*millimetres[2].load(),1},
+            {0,0,0,degrees[0].load(),degrees[1].load(),degrees[2].load()}));
+    }
+};
+struct SupportGrip {
+    bool held=false;
+    bool Update(bool eligible,float pressure,const Matrix4& weapon,const Matrix4& palm,float units) {
+        if(!eligible || !std::isfinite(pressure) || pressure<(held?.25f:.60f))return held=false;
+        // Imperial E-11 support palm in main-grip space, measured on the stock pose.
+        auto p=ComposeRigid(InverseRigid(weapon),palm).o;
+        p.x-=.001f;p.y-=.013f;p.z+=.235f;
+        const float radius=(held?.19f:.105f)*units;
+        return held=p.x*p.x+p.y*p.y+p.z*p.z<=radius*radius;
+    }
+};
 struct WeaponMotion {
     GripProfiles::Trim profile{};
     Matrix4 reference{},filtered{};
     XrTime lastTime=0;
     bool calibrated=false;
+    SupportGrip support;
     enum Mode : unsigned { MirrorX=1, TranslationOnly=2, Raw=4, FixedPivot=8, Absolute=16, PreserveOrigin=32, ModelGrip=64, WorldProjection=128, ControllerOrientation=256 };
     unsigned pairMode=0;
     Vec4 pivot{};
@@ -192,7 +347,7 @@ struct WeaponMotion {
         return {metres(0),metres(8),metres(16),1};
     }
     static inline std::atomic<unsigned> requestedMode{0};
-    static Matrix4 Smooth(const Matrix4& previous,const Matrix4& next,float dt) {
+    static Matrix4 Smooth(const Matrix4& previous,const Matrix4& next,float dt,bool braced=false) {
         using namespace DirectX;
         auto orientation=[](const Matrix4& m) {
             XMMATRIX r(m.x.x,m.x.y,m.x.z,0,m.y.x,m.y.y,m.y.z,0,
@@ -203,7 +358,8 @@ struct WeaponMotion {
         const float dot=std::abs(XMVectorGetX(XMVector4Dot(a,b)));
         const float angle=2.f*std::acos(dot>1.f?1.f:dot);
         // Do not let lateral hand movement change the wrist damping.
-        const float tau=.018f+.045f/(1.f+angle*5.f);
+        const float tau=.018f+.045f/(1.f+angle*5.f)
+            +(braced?.075f/(1.f+angle*angle*625.f):0.f);
         const float gain=1.f-std::exp(-dt/tau);
         XMFLOAT4 q;
         XMStoreFloat4(&q,XMQuaternionNormalize(XMQuaternionSlerp(a,b,gain)));
@@ -233,11 +389,12 @@ struct WeaponMotion {
             else {
                 const float dt=float(time-lastTime)*1e-9f;
                 const auto prev=filtered.o;
-                filtered=Smooth(filtered,sample,dt);
+                filtered=Smooth(filtered,sample,dt,support.held);
                 if(pairMode&Absolute) {
                     const float x=sample.o.x-prev.x,y=sample.o.y-prev.y,z=sample.o.z-prev.z;
                     const float distance=std::sqrt(x*x+y*y+z*z);
-                    const float tau=.008f+.045f/(1.f+distance*distance*2500.f);
+                    const float tau=.008f+.045f/(1.f+distance*distance*2500.f)
+                        +(support.held?.035f/(1.f+distance*distance*10000.f):0.f);
                     const float k=1.f-std::exp(-dt/tau);
                     filtered.o={prev.x+x*k,prev.y+y*k,prev.z+z*k,1};
                 }
@@ -286,6 +443,9 @@ class WeaponProbe {
     Ptr<ID3D11DeviceContext1> ctx;
     Ptr<ID3DDeviceContextState> state;
     Ptr<ID3D11ComputeShader> shader;
+    Ptr<ID3D11GeometryShader> palmCapture;
+    Ptr<ID3D11Buffer> palmBuffer;
+    Ptr<ID3D11ShaderResourceView> palmView;
     Ptr<ID3D11Buffer> output,constant,params;
     Matrix4 motion{{1,0,0,0},{0,1,0,0},{0,0,1,0},{-.06f,0,0,1}};
     bool dirty=true,wasHidden=false;
@@ -294,6 +454,84 @@ class WeaponProbe {
 public:
     static inline std::atomic<ULONGLONG> until{0};
     static inline std::atomic_bool requested=false,hideArms=false;
+    // Desktop isolation probe. Only count/start pairs that passed the arm layout filter.
+    static inline std::atomic_uint armSelection{0};
+    static inline unsigned armSections[16]{},armCount=0;
+    static bool IsolateArm(unsigned count,unsigned start,unsigned selection) {
+        if(!selection)return false;
+        const unsigned key=(count<<16)|start;
+        unsigned i=0;
+        while(i<armCount && armSections[i]!=key)++i;
+        if(i==armCount && armCount<16)armSections[armCount++]=key;
+        return i<16 && selection==i+1;
+    }
+    // Keep surfaces intact. Use draw order only to label the two anchor surfaces.
+    static unsigned GroupHands(std::vector<unsigned short>& ids,unsigned& components,
+                               const std::vector<Vec4>* positions=nullptr,unsigned* moved=nullptr) {
+        if(moved)*moved=0;
+        components=0;
+        if(ids.empty() || ids.size()%3)return 0;
+        std::vector<unsigned> parent(65536),votes(65536),total(65536);
+        for(auto id:ids)parent[id]=id;
+        auto root=[&](unsigned v){
+            while(parent[v]!=v){parent[v]=parent[parent[v]];v=parent[v];}
+            return v;
+        };
+        for(size_t i=0;i<ids.size();i+=3){
+            const auto r=root(ids[i]);
+            parent[root(ids[i+1])]=r;
+            parent[root(ids[i+2])]=r;
+        }
+        for(size_t i=0;i<ids.size();i+=3){
+            auto r=root(ids[i]);
+            if(!total[r]++)++components;
+            if(i<ids.size()/2)++votes[r];
+        }
+        if(positions && positions->size()>*std::max_element(ids.begin(),ids.end())){
+            std::vector<Vec4> centers(65536);
+            std::vector<unsigned> roots;
+            for(auto id:ids){
+                const auto r=root(id);
+                auto& c=centers[r];
+                if(!c.w)roots.push_back(r);
+                const auto& v=(*positions)[id];
+                c.x+=v.x;c.y+=v.y;c.z+=v.z;c.w++;
+            }
+            unsigned anchors[2]{},largest[2]{};
+            for(auto r:roots){
+                auto& c=centers[r];c.x/=c.w;c.y/=c.w;c.z/=c.w;
+                const int side=votes[r]*2<total[r];
+                if(total[r]>largest[side]){anchors[side]=r;largest[side]=total[r];}
+            }
+            auto distance=[](Vec4 a,Vec4 b){
+                float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+                return x*x+y*y+z*z;
+            };
+            const auto a=centers[anchors[0]],b=centers[anchors[1]];
+            if(largest[0] && largest[1] && distance(a,b)>.0025f){
+                for(auto r:roots){
+                    const float da=distance(centers[r],a),db=distance(centers[r],b);
+                    if(std::min(da,db)>.8f*std::max(da,db))continue;
+                    if(moved && (da>db)!=(votes[r]*2<total[r]))++*moved;
+                    votes[r]=da>db?0:total[r];
+                }
+            }
+        }
+        std::vector<unsigned short> ordered;
+        ordered.reserve(ids.size());
+        unsigned split=0;
+        for(int side=0;side<2;++side){
+            for(size_t i=0;i<ids.size();i+=3){
+                const auto r=root(ids[i]);
+                if((votes[r]*2<total[r])==side)
+                    ordered.insert(ordered.end(),ids.begin()+i,ids.begin()+i+3);
+            }
+            if(!side)split=static_cast<unsigned>(ordered.size());
+        }
+        if(!split || split==ids.size())return 0;
+        ids.swap(ordered);
+        return split;
+    }
     static unsigned ArmStride(unsigned count,unsigned start=0) {
         if(count==56640 && start==21388)return 56; // Imperial Specialist gloves
         if(count==4248 && start==19224)return 40; // First Order sleeve, legs start at 39052
@@ -474,6 +712,7 @@ public:
         if(i>=0)observed=i;
     }
     void NextFrame(){
+        armCount=0;
         GripProfiles::active=observed;
         observed=-1;draws=armDraws=extraDraws=inspected=0;
     }
@@ -489,6 +728,8 @@ cbuffer Camera:register(b0){float4 v[80];};
 cbuffer Motion:register(b1){float4 dx,dy,dz,dt;};
 Buffer<float4> instanceData:register(t0);
 StructuredBuffer<float4> bones:register(t1);
+Buffer<float4> glove:register(t2);
+groupshared float3 sums[80];
 RWStructuredBuffer<float4> result:register(u0);
 [numthreads(80,1,1)]
 void CS(uint i:SV_GroupIndex) {
@@ -498,6 +739,21 @@ void CS(uint i:SV_GroupIndex) {
     bool localView=all(abs(v[37].xyz)<4.0) && v[6].z==0 && v[7].z==0 &&
         v[6].x>0 && v[7].y>0 && v[9].z==-1 && abs(v[13].w+v[4].w)>0.001 &&
         abs(dot(v[2].xyz,v[37].xyz)+v[2].w)<0.01;
+    // The native VS has already applied skinning and the first-person projection.
+    // Undo perspective using clip W before averaging, so near fingers do not dominate.
+    float3 palm=0;
+    if(dz.w==5) {
+        float3 sum=0;
+        for(uint k=i;k<8673;k+=80) {
+            float4 clip=glove[k];
+            sum+=float3(clip.x/v[6].x,clip.y/v[7].y,-clip.w);
+        }
+        sums[i]=sum;
+        GroupMemoryBarrierWithGroupSync();
+        [loop] for(uint t=0;t<80;t++) palm+=sums[t];
+        palm/=8673.0;
+        if(!all(isfinite(palm)) || any(abs(palm)>3) || palm.z>=-.01) {result[i]=row;return;}
+    }
     if(localView && dx.w==2) {
         // Native pose after a square resize. Keep the game vertical FOV (including
         // ADS), depth and animation. Correct only the cached horizontal aspect.
@@ -510,12 +766,17 @@ void CS(uint i:SV_GroupIndex) {
         float3x3 nativeView=float3x3(v[2].xyz,v[3].xyz,v[4].xyz);
         float3x3 moved=mul(rot,nativeView);
         float3 translationDelta=dt.xyz;
-        if(dz.w!=0) {
+        if(dz.w==5) {
+            translationDelta-=mul(rot,palm);
+        } else if(dz.w!=0) {
             // Default infantry blasters share the bone 6 grip frame.
             uint n,stride; bones.GetDimensions(n,stride);
             uint base=asuint(instanceData[12].x);
-            if(n<21 || base>n-21){result[i]=row;return;}
-            uint j=base+18;
+            // Imperial glove joint 110 follows the weapon root. Transform
+            // the original support animation exactly as the weapon mesh.
+            uint offset=dz.w==6 ? 330u : 18u;
+            if(n<offset+3 || base>n-(offset+3)){result[i]=row;return;}
+            uint j=base+offset;
             float4 anchor=float4(0,-.035,-.030,1);
             float3 grip=float3(dot(bones[j],anchor),dot(bones[j+1],anchor),dot(bones[j+2],anchor));
             float3 local=mul(nativeView,grip)+float3(v[2].w,v[3].w,v[4].w);
@@ -525,7 +786,17 @@ void CS(uint i:SV_GroupIndex) {
                 // Cancel native view and bone rotation before applying eye-relative aim.
                 float3x3 bone=float3x3(bones[j].xyz,bones[j+1].xyz,bones[j+2].xyz);
                 float3x3 basis=mul(nativeView,bone);
-                if(!(abs(determinant(basis)-1)<.05)){result[i]=row;return;}
+                // Invert the measured uniform scale as well as the rotation.
+                // Keep discovery of unknown draws restricted to rigid models.
+                float scale2=dot(basis[0],basis[0]);
+                if((dz.w==2 || dz.w==6) && scale2>=.49 && scale2<=1.69) {
+                    float3x3 unit=basis*rsqrt(scale2);
+                    if(abs(determinant(unit)-1)<.002 &&
+                       abs(dot(unit[1],unit[1])-1)<.002 && abs(dot(unit[2],unit[2])-1)<.002 &&
+                       abs(dot(unit[0],unit[1]))<.002 && abs(dot(unit[0],unit[2]))<.002 &&
+                       abs(dot(unit[1],unit[2]))<.002) basis/=scale2;
+                    else {result[i]=row;return;}
+                } else if(!(abs(determinant(basis)-1)<.05)){result[i]=row;return;}
                 // Unknown sections must have a weapon grip in the native view.
                 // Test before applying controller rotation or the square projection.
                 if(dz.w==3) {
@@ -602,6 +873,65 @@ void CS(uint i:SV_GroupIndex) {
         if(!CandidateLayout(stride,rt.Format))return false;
         return Submit(draw,false,true,0,true,desktop);
     }
+    static Matrix4 LeftMotion(const Matrix4& eye,const Matrix4& grip,float scale) {
+        auto delta=ComposeRigid(InverseRigid(eye),LeftGloveTrim::Apply(grip));
+        delta.o.x*=scale;delta.o.y*=scale;delta.o.z*=scale;
+        return delta;
+    }
+    // Only the validated 8673-index Imperial Assault glove uses this pass.
+    bool InitPalm() {
+        if(palmView)return true;
+        Ptr<ID3D11Device> device;ctx->GetDevice(&device);
+        const char gs[]=R"(
+struct Vertex {float4 p:SV_Position;};
+[maxvertexcount(3)]
+void GS(triangle Vertex input[3],inout PointStream<Vertex> outputStream) {
+    [unroll] for(uint k=0;k<3;k++) outputStream.Append(input[k]);
+})";
+        Ptr<ID3DBlob> code;
+        if(FAILED(D3DCompile(gs,sizeof(gs)-1,nullptr,nullptr,nullptr,"GS","gs_5_0",0,0,&code,nullptr)))return false;
+        D3D11_SO_DECLARATION_ENTRY position{0,"SV_Position",0,0,4,0};
+        UINT stride=16;
+        if(FAILED(device->CreateGeometryShaderWithStreamOutput(code->GetBufferPointer(),code->GetBufferSize(),
+            &position,1,&stride,1,D3D11_SO_NO_RASTERIZED_STREAM,nullptr,palmCapture.ReleaseAndGetAddressOf())))return false;
+        D3D11_BUFFER_DESC desc{};desc.ByteWidth=8673*16;
+        desc.BindFlags=D3D11_BIND_STREAM_OUTPUT|D3D11_BIND_SHADER_RESOURCE;
+        if(FAILED(device->CreateBuffer(&desc,nullptr,palmBuffer.ReleaseAndGetAddressOf())))return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+        viewDesc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;viewDesc.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;
+        viewDesc.Buffer.NumElements=8673;
+        return SUCCEEDED(device->CreateShaderResourceView(palmBuffer.Get(),&viewDesc,&palmView));
+    }
+    template<class Draw> void TrackLeft(Draw&& draw,const Matrix4& delta,float focal) {
+        D3D11_PRIMITIVE_TOPOLOGY topology{};ctx->IAGetPrimitiveTopology(&topology);
+        Ptr<ID3D11GeometryShader> gs;ctx->GSGetShader(&gs,nullptr,nullptr);
+        ID3D11Buffer* streams[4]{};ctx->SOGetTargets(4,streams);
+        bool busy=false;
+        for(auto stream:streams)if(stream){busy=true;stream->Release();}
+        if(gs || busy || topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !InitPalm()){draw();return;}
+        UINT offset=0;auto* buffer=palmBuffer.Get();
+        ctx->GSSetShader(palmCapture.Get(),nullptr,0);
+        ctx->SOSetTargets(1,&buffer,&offset);
+        draw();
+        ctx->SOSetTargets(0,nullptr,nullptr);
+        ctx->GSSetShader(nullptr,nullptr,0);
+        const auto saved=motion;
+        motion=delta;motion.o.w=-focal;motion.y.w=1;
+        dirty=true;
+        if(!Submit(draw,false,false,0,false,false,false,true,true))draw();
+        motion=saved;dirty=true;
+    }
+    template<class Draw> void PreviewLeft(Draw&& draw,float x,float y) {
+        const auto saved=motion;
+        motion={{1,0,0,0},{0,1,0,0},{0,0,1,0},{x,y,0,0}};
+        dirty=true;
+        if(!Submit(draw,false,false,0,false,false,false,true))draw();
+        motion=saved;
+        dirty=true;
+    }
+    template<class Draw> void SupportHand(Draw&& draw) {
+        if(!Submit(draw,false,true,0,false,false,false,true,false,true))draw();
+    }
     template<class Draw> void NativeSquare(Draw&& draw,bool arm=false) {
         if(!Submit(draw,false,false,0,false,false,true,arm))draw();
     }
@@ -610,7 +940,7 @@ void CS(uint i:SV_GroupIndex) {
     }
 private:
     template<class Draw> bool Submit(Draw&& draw,bool hide,bool model,unsigned barrel,bool extra,bool desktop=false,
-                                     bool square=false,bool arm=false) {
+                                     bool square=false,bool arm=false,bool palm=false,bool support=false) {
         auto& used=(hide || arm)?armDraws:draws;
         if(!constant || (!extra && used>=16))return false;
         Ptr<ID3D11Buffer> source;UINT first=0,count=0;
@@ -636,7 +966,7 @@ private:
         auto* cb=source.Get();auto* uav=view.Get();
         if(square || dirty || hide!=wasHidden || model || motion.z.w!=0) {
             auto data=motion;
-            motion.z.w=data.z.w=desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
+            motion.z.w=data.z.w=support?6.f:palm?5.f:desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
             data.x.w=square?2.f:hide?1.f:0.f;
             ctx->UpdateSubresource(params.Get(),0,nullptr,&data,0,0);
             dirty=square;wasHidden=hide;
@@ -647,7 +977,10 @@ private:
         ctx->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
         ID3D11ShaderResourceView* inputs[]={instance.Get(),palette.Get()};
         if(model)ctx->CSSetShaderResources(0,2,inputs);
+        auto* glove=palmView.Get();
+        if(palm)ctx->CSSetShaderResources(2,1,&glove);
         ctx->Dispatch(1,1,1);
+        if(palm){glove=nullptr;ctx->CSSetShaderResources(2,1,&glove);}
         if(model){inputs[0]=inputs[1]=nullptr;ctx->CSSetShaderResources(0,2,inputs);}
         uav=nullptr;ctx->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
         ID3D11Buffer* none=nullptr;ctx->CSSetConstantBuffers(0,1,&none);

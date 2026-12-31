@@ -8,6 +8,7 @@ struct VrOptions {
     static bool Key(UINT message,WPARAM key,LPARAM flags);
     static bool Update();
     static bool IsVisible();
+    static bool HandPage();
 #ifdef BF2VR_DIAGNOSTICS
     static bool WeaponPage();
 #endif

@@ -689,13 +689,101 @@ int main() {
                 require(BF2VR::WeaponProbe::ArmStride(n)!=0,"confirmed arm mesh");
             for(unsigned n:{192,28506,180,30798,72,46089,5142,43590,96,41955,240,17664,13014,144,41799,720,13524,31524,34788,26910,15336})
                 require(!BF2VR::WeaponProbe::ArmStride(n),"retain body and blaster");
+            for(float pressure:{0.f,.5f,1.f}) {
+                const auto pose=BF2VR::OpenGlove::Curl(pressure);
+                for(auto& row:pose) {
+                    auto matrix=DirectX::XMLoadFloat3x4(&row);
+                    require(std::abs(DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(matrix))-1)<.0001f,"rigid glove joints");
+                    if(!pressure)require(DirectX::XMMatrixIsIdentity(matrix),"open glove at rest");
+                }
+                if(pressure>0)require(std::abs(pose[3]._11-1)>.01f,"squeeze curls fingers");
+            }
+            {
+                BF2VR::SupportGrip support;
+                auto palm=head;palm.o.z=-.235f;
+                require(!support.Update(true,.2f,head,palm,1) && support.Update(true,.7f,head,palm,1),"support requires squeeze");
+                palm.o.x=.14f;
+                require(support.Update(true,.4f,head,palm,1) && !support.Update(true,.2f,head,palm,1) &&
+                    !support.Update(true,1,head,palm,1),"release and grab hysteresis");
+                palm.o.x=0;support.Update(true,1,head,palm,1);
+                require(!support.Update(false,1,head,palm,1),"lost support tracking");
+                auto wrist=head;wrist.x={std::cos(.01f),std::sin(.01f),0,0};wrist.y={-wrist.x.y,wrist.x.x,0,0};
+                auto normal=BF2VR::WeaponMotion::Smooth(head,wrist,.01f);
+                auto steady=BF2VR::WeaponMotion::Smooth(head,wrist,.01f,true);
+                require(steady.x.y>0 && steady.x.y<normal.x.y,"support damps wrist jitter");
+            }
             BF2VR::WeaponProbe probe;
+            for(float baseline:{-.032f,.032f}){
+                Matrix4 eye{{1,0,0,0},{0,1,0,0},{0,0,1,0},{baseline,1.7f,0,1}};
+                Matrix4 grip{{0,1,0,0},{-1,0,0,0},{0,0,1,0},{-.2f,1.6f,-.5f,1}};
+                auto m=probe.LeftMotion(eye,grip,1.075f);
+                require(std::abs(m.o.x-(-.2f-baseline)*1.075f)<1e-5f &&
+                        std::abs(m.o.y+.1075f)<1e-5f && std::abs(m.o.z+.5375f)<1e-5f,
+                        "left palm rotation preserves stereo offset");
+            }
+            {
+                auto& mm=BF2VR::LeftGloveTrim::millimetres;
+                mm[0]=10;mm[1]=20;mm[2]=30;
+                Matrix4 grip{{0,1,0,0},{-1,0,0,0},{0,0,1,0},{0,0,0,1}};
+                auto result=BF2VR::LeftGloveTrim::Apply(grip);
+                require(std::abs(result.o.x+.02f)<1e-5f && std::abs(result.o.y-.01f)<1e-5f &&
+                    std::abs(result.o.z+.03f)<1e-5f,"glove translation follows controller axes");
+                for(auto& axis:mm)axis=0;
+            }
+            std::vector<unsigned short> mixed{0,1,2,2,3,0,4,5,6,0,3,8,6,7,4,7,9,4};
+            unsigned components=0;
+            require(probe.GroupHands(mixed,components)==9 && components==2 &&
+                    mixed==std::vector<unsigned short>{0,1,2,2,3,0,0,3,8,4,5,6,6,7,4,7,9,4},
+                    "interleaved glove triangles regroup without changing winding");
+            std::vector<unsigned short> trim{0,1,2,2,3,0,4,5,6,7,8,9,9,10,7};
+            std::vector<Vec4> coords(11);
+            for(int k=7;k<=10;++k)coords[k].x=.4f;
+            coords[4].x=coords[5].x=coords[6].x=.39f;
+            unsigned moved=0;
+            require(probe.GroupHands(trim,components,&coords,&moved)==6 && moved==1,"trim grouped by proximity");
+            std::vector<unsigned short> joined{0,1,2,2,3,4};
+            require(!probe.GroupHands(joined,components) && components==1,"preserve connected mesh");
+            require(probe.IsolateArm(17346,11736,1) && !probe.IsolateArm(11736,0,1) &&
+                    probe.IsolateArm(11736,0,2) && !probe.IsolateArm(17346,11736,2),"separate Imperial arm sections");
+            probe.NextFrame();
+            require(probe.IsolateArm(25854,0,1) && !probe.IsolateArm(25854,0,2),"single droid arm section");
+            probe.NextFrame();
             require(SUCCEEDED(probe.Initialize(device.Get(),context.Get())),"weapon shader setup");
             ComPtr<ID3D11DeviceContext1> ctx;require(SUCCEEDED(context.As(&ctx)),"weapon context");
             D3D11_BUFFER_DESC b{};b.ByteWidth=2048;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             ComPtr<ID3D11Buffer> camera;require(SUCCEEDED(device->CreateBuffer(&b,nullptr,&camera)),"camera fixture");
             UINT first=0,count=80;auto* native=camera.Get();
             ctx->VSSetConstantBuffers1(2,1,&native,&first,&count);
+            {
+                require(probe.InitPalm(),"left glove stream output resources");
+                const char code[]="float4 VS(uint id:SV_VertexID):SV_Position{return float4(.2,-.3,.01,.6);}";
+                ComPtr<ID3DBlob> blob;ComPtr<ID3D11VertexShader> vs,old;
+                require(SUCCEEDED(D3DCompile(code,sizeof(code)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",0,0,&blob,nullptr)) &&
+                    SUCCEEDED(device->CreateVertexShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&vs)),"palm fixture");
+                ctx->VSGetShader(&old,nullptr,nullptr);
+                D3D11_PRIMITIVE_TOPOLOGY prior{};ctx->IAGetPrimitiveTopology(&prior);
+                ctx->VSSetShader(vs.Get(),nullptr,0);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                float rows[128][4]{};
+                rows[2][0]=rows[3][1]=rows[4][2]=rows[6][0]=rows[7][1]=1;
+                rows[9][2]=-1;rows[13][3]=-2;
+                ctx->UpdateSubresource(native,0,nullptr,rows,0,0);
+                Matrix4 wrist{{0,1,0,0},{-1,0,0,0},{0,0,1,0},{-.1f,.1f,-.4f,1}};
+                int calls=0;
+                probe.TrackLeft([&]{
+                    if(!calls++){ctx->Draw(8673,0);return;}
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                        data.size()==1280,"glove camera readback");
+                    float out[80][4];memcpy(out,data.data(),sizeof(out));
+                    require(std::abs(out[2][3]+.4f)<.001f && std::abs(out[3][3]+.1f)<.001f &&
+                        std::abs(out[4][3]-.2f)<.001f,"animated palm rotates about grip");
+                },wrist,.77f);
+                require(calls==2,"glove measured and drawn");
+                ctx->VSSetShader(old.Get(),nullptr,0);ctx->IASetPrimitiveTopology(prior);
+                probe.NextFrame();
+            }
 #ifdef BF2VR_DIAGNOSTICS
             {
                 using Audit=BF2VR::MarkerGeometryAudit;
@@ -763,6 +851,14 @@ int main() {
                     float projected=0;memcpy(&projected,data.data()+10*16,4);
                     require(projected==(x==0?0.f:1.08f),"hide only local arms while looking down");
                 },true);
+                probe.PreviewLeft([&]{
+                    ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                    std::vector<unsigned char> data;
+                    require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"left hand camera");
+                    float shift=0;memcpy(&shift,data.data()+10*16+12,4);
+                    require(std::abs(shift-(x==0?-.1188f:0.f))<.00001f,"only local glove shifts");
+                },-.11f,.06f);
                 ComPtr<ID3D11Buffer> after;ctx->VSGetConstantBuffers1(2,1,&after,&first,&count);
                 require(after.Get()==native && first==0 && count==80,"camera restored");
             }
@@ -888,6 +984,41 @@ int main() {
                         require(std::abs(out[3][2])<1e-5f && std::abs(out[4][2]+1)<1e-5f &&
                             std::abs(out[3][3]-.005f)<1e-5f,"native pitch leaves controller orientation and grip intact");
                     },false,true);
+                }
+                for(float size:{.8f,1.2f}) {
+                    bones[21][0]=bones[22][1]=bones[23][2]=size;
+                    bind(2,bones,sizeof(bones));
+                    probe.NextFrame();
+                    auto aim=head;aim.o={.2f,-.15f,-.45f,1};
+                    probe.SetMotion(aim,true,.76733f,true);
+                    probe.Run([&]{
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"scaled weapon readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[2][0]*size+1)<1e-5f &&
+                            std::abs(out[2][0]*.12f+out[2][3]-.2f)<1e-5f,"scaled grip retains size and anchor");
+                    },false,true);
+                }
+                bones[21][0]=bones[22][1]=bones[23][2]=1;
+                bind(2,bones,sizeof(bones));
+                {
+                    float glove[336][4]{};
+                    memcpy(glove[333],bones[21],3*sizeof(bones[0]));
+                    bind(2,glove,sizeof(glove));
+                    auto aim=head;aim.o={.2f,-.15f,-.45f,1};
+                    probe.SetMotion(aim,true,.76733f,true);
+                    probe.SupportHand([&]{
+                        ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),current.Get(),data)) &&
+                            data.size()==1280,"support hand readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[2][0]+1)<1e-5f && std::abs(out[2][3]-.32f)<1e-5f &&
+                            std::abs(out[3][3]-.005f)<1e-5f,"support hand uses weapon transform");
+                    });
+                    bind(2,bones,sizeof(bones));
                 }
                 // Unknown weapon and attachment layouts use the same native grip.
                 probe.NextFrame();
