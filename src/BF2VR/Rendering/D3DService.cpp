@@ -59,7 +59,44 @@
 #include <UiAnchorTransform.h>
 namespace BF2VR {
 namespace {
-SafetyHookInline clearTrialHook,bindTrialHook;
+SafetyHookInline clearTrialHook,bindTrialHook,resolveDispatchHook;
+void STDMETHODCALLTYPE ResolveDispatch(ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z) {
+    auto& pair=LightingCapture::pair;
+    if(x==270 && y>1 && Runtime::enabled && ctx==D3DService::pContext &&
+       PairCapture::preview && pair.count==1 && !pair.sealed && !pair.resolved) {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ID3D11ShaderResourceView> source;
+        ctx->CSGetShaderResources(3,1,&source);
+        ComPtr<ID3D11Resource> from;
+        if(source)source->GetResource(&from);
+        ComPtr<ID3D11Texture2D> input;
+        if(from && SUCCEEDED(from.As(&input)) && reinterpret_cast<uintptr_t>(input.Get())==pair.first) {
+            ID3D11UnorderedAccessView* views[8]{};
+            ctx->CSGetUnorderedAccessViews(0,8,views);
+            uintptr_t target=0;
+            unsigned matches=0,slot=0;
+            for(unsigned k=0;k<8;++k) {
+                if(!views[k])continue;
+                ComPtr<ID3D11UnorderedAccessView> view;
+                view.Attach(views[k]);
+                ComPtr<ID3D11Resource> to;
+                view->GetResource(&to);
+                ComPtr<ID3D11Texture2D> output;
+                if(FAILED(to.As(&output)) || input.Get()==output.Get())continue;
+                D3D11_TEXTURE2D_DESC d{};output->GetDesc(&d);
+                D3D11_UNORDERED_ACCESS_VIEW_DESC u{};view->GetDesc(&u);
+                if(d.Width==2160 && d.Height==2160 && d.Format==DXGI_FORMAT_R11G11B10_FLOAT &&
+                   d.ArraySize==1 && u.ViewDimension==D3D11_UAV_DIMENSION_TEXTURE2D && !u.Texture2D.MipSlice) {
+                    target=reinterpret_cast<uintptr_t>(output.Get());slot=k;++matches;
+                }
+            }
+            if(matches==1)pair.resolved=target;
+            static unsigned reports=0;
+            if(reports<4){++reports;Logging::Log(std::format("[PairAA] dispatch={}x{}x{} matches={} slot={}",x,y,z,matches,slot));}
+        }
+    }
+    resolveDispatchHook.unsafe_call<void>(ctx,x,y,z);
+}
 void STDMETHODCALLTYPE BindTrial(ID3D11DeviceContext* ctx,UINT n,ID3D11RenderTargetView* const* next,ID3D11DepthStencilView* depth) {
     if(ctx==D3DService::pContext && Runtime::enabled && LightingCapture::enabled &&
        LightingCapture::pair.count==1 && !LightingCapture::pair.sealed) {
@@ -393,6 +430,8 @@ bool uiCursorAllowed=false;
 Microsoft::WRL::ComPtr<ID3D11RenderTargetView> hudOverlayTarget;
 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudOverlayView;
 uint64_t hudOverlayFrame=~0ull;
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pairHud;
+uint64_t pairHudFrame=~0ull;
 
 HRESULT PrepareHudOverlay(ID3D11DeviceContext* context,ID3D11RenderTargetView* native) {
     if(!hudOverlayTarget || !hudOverlayView) {
@@ -480,6 +519,10 @@ template<class Draw> void ExecuteHudDraw(ID3D11DeviceContext* context,Draw&& dra
             static auto last=Timing::Clock::time_point{};static unsigned draws=0;++draws;
             if(Timing::Clock::now()-last>=std::chrono::seconds(5)) { last=Timing::Clock::now();Logging::Log(std::format("[HUD_TRANSFORM] Consumer draws processed={} since previous report",draws));draws=0; }
 #endif
+            if(PairCapture::preview) {
+                context->PSGetShaderResources(slot,1,pairHud.ReleaseAndGetAddressOf());
+                pairHudFrame=uiPlacementFrame;
+            }
             issued=true;draw();MenuInput::SetVisualActive(menuMode);return;
         }
         issued=true;draw();
@@ -527,7 +570,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
         {
             uiFrameAimValid=BF2Service::HudAim(uiFrameAim);
             uiFrameReproject=Runtime::hudMarkerReprojection && BF2Service::HudReprojection(uiFrameMapping);
-#ifdef BF2VR_DIAGNOSTICS
+
             static auto last=Timing::Clock::time_point{};
             const auto now=Timing::Clock::now();
             if(now-last>=std::chrono::seconds(5)) {
@@ -535,7 +578,7 @@ template<class Draw> void ExecuteAnchoredUiDraw(ID3D11DeviceContext* context,uns
                 Logging::Log(std::format("[HUD_ANCHOR] Aim valid={} NDC=({:.3f},{:.3f}) marker reprojection={}",
                     uiFrameAimValid,uiFrameAim.x,uiFrameAim.y,uiFrameReproject));
             }
-#endif
+
         }
     }
     if(worldLayer && Runtime::hudMarkerReprojection && !uiFrameReproject && !Runtime::desktopAuditOnly) {draw();return;}
@@ -1143,6 +1186,7 @@ void D3DService::SelectHudSurface(int index) {
     MenuInput::SetVisualActive(false);
     hudSlots.fill(false);hudMayBeBound=false;
     selectedHudTargetKey=nullptr;selectedHudTarget.Reset();
+    pairHud.Reset();pairHudFrame=~0ull;
     hudOverlayTarget.Reset();hudOverlayView.Reset();hudOverlayFrame=~0ull;
     selectedHudView.Reset();selectedHudResource.Reset();
     knownHudSlot=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
@@ -1354,17 +1398,23 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                 PairCapture::weaponSlot=PairCapture::weaponCalls[0]=PairCapture::weaponCalls[1]=0;
             }
             if(!PairCapture::pairedRun)PairCapture::trace.Present(pContext);
-            static unsigned watchdog=0,readyFrames=0;
-            // Let the square resize and the first camera calibration finish before switching.
-            if(PairCapture::automatic && !Runtime::desktopAuditOnly && !PairCapture::busy) {
-                if(squareBackbuffer && OpenXRService::renderReady && OpenXRService::poseValid &&
-                   OpenXRService::xrRunning && !OpenXRService::xrExiting) {
-                    if(++readyFrames>=210 && !PairCapture::busy.exchange(true)) {
+            static unsigned watchdog=0;
+            static ULONGLONG resizeStart=0;
+            if(PairCapture::automatic && !Runtime::desktopAuditOnly && !PairCapture::busy &&
+               OpenXRService::renderReady && OpenXRService::poseValid && OpenXRService::xrRunning &&
+               !OpenXRService::xrExiting) {
+                if(!resizeStart)resizeStart=GetTickCount64();
+                if(squareBackbuffer && (!squareSource.expected.load() || squareSource.matches>=4)) {
+                    if(!PairCapture::busy.exchange(true)) {
                         PairCapture::automatic=false;
                         PairCapture::request=6;
-                        Logging::Log("[PairXR] Starting continuous stereo");
+                        Runtime::effects[Runtime::aaRow]=0;
+                        Logging::Log("[PairXR] Starting continuous stereo with game AA");
                     }
-                } else readyFrames=0;
+                } else if(GetTickCount64()-resizeStart>6500) {
+                    PairCapture::automatic=false;
+                    Logging::Log("[PairXR] Square source unavailable; restoring alternate eyes");
+                }
             }
             if(!PairCapture::trace.frame && !PairCapture::trigger && !LightingCapture::ready) {
                 if(auto mode=PairCapture::request.exchange(0)) {
@@ -1372,6 +1422,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     LightingCapture::enabled=true;
                     if(mode==5 || mode==6) {
                         watchdog=0;
+                        LightingCapture::exposure={};
                         PairCapture::preview=mode==6;
                         remaining=mode==6?1u:24u;
                         completed=lastSerial=shown=0;
@@ -1433,7 +1484,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     if (SUCCEEDED(hr)) hr = swapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
                     if (SUCCEEDED(hr)) {
                         D3D11_TEXTURE2D_DESC actual{}; backbuffer->GetDesc(&actual);
-                        squareBackbuffer=actual.Width && actual.Width==actual.Height;
+                        squareBackbuffer=actual.Width==2160 && actual.Height==2160;
                         squareSource.windowed=desc.Windowed!=FALSE;
                         if(squareSource.expected.load()) {
                             auto* current=DXRenderer::getScreen();
@@ -1564,11 +1615,25 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             bool valid=serial && serial==capture.serial && serial==PairCapture::trace.frame &&
                                 (!lastSerial || serial==lastSerial+1) && capture.count==2 && capture.boundaries==12 &&
                                 PairCapture::verifiedPose==OpenXRService::poseRevision;
+                            static unsigned aaSamples=0;
+                            static bool previousOff=false;
+                            if(previousOff!=OpenXRService::aaOffPair || !completed) {
+                                previousOff=OpenXRService::aaOffPair;
+                                aaSamples=0;
+                            }
+                            ++aaSamples;
+                            auto* currentHud=pairHudFrame==uiPlacementFrame-1?pairHud.Get():nullptr;
+                            if(aaSamples==8 || aaSamples==30 || aaSamples%300==0)
+                                Logging::Log(std::format("[StereoUI] hud={} resolve={} lateCopies={}",currentHud!=nullptr,
+                                    capture.resolved!=0,capture.resolvedCopies));
+                            if(aaSamples==1 || aaSamples==8 || aaSamples==30 || aaSamples%300==0)
+                                Logging::Log(std::format("[PairAA] off={} sample={} leftCopies={} capped={} sharedTone={} valid={}",
+                                    previousOff,aaSamples,capture.switches,capture.capped,capture.sharedTone,valid));
                             capture.sealed=true;
                             for(int i=0;i<2 && valid;++i) {
                                 auto* image=capture.copies[2+i].Get();
                                 valid=image && frameBlitter->Copy(image,DXGI_FORMAT_R11G11B10_FLOAT,trial.outputs[i],
-                                    OpenXRService::swapchainWidth,OpenXRService::swapchainHeight,1.f,nullptr,false,-2)==S_OK;
+                                    OpenXRService::swapchainWidth,OpenXRService::swapchainHeight,1.f,currentHud,false,-2,nullptr,1.f,0,false,true)==S_OK;
                             }
                             // Validate both GPU writes before enabling any visible layer.
                             const bool stop=PairCapture::preview && ((GetAsyncKeyState(VK_F12)&0x8000) ||
@@ -1579,6 +1644,7 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                                 fovs[i]={f[0],f[1],f[2],f[3]};
                             }
                             const bool show=valid && !stop && PairCapture::preview && completed>=PairCapture::warmup;
+                            if(show && !shown)Logging::Log(std::format("[PairXR] fixed warmup skipped={}",completed));
                             const bool released=show ? OpenXRService::FinishPair(trial.ticket,serial,
                                 {capture.serial,PairCapture::trace.frame},&fovs) : OpenXRService::DiscardPair(trial.ticket);
                             if(show && released) {
@@ -1616,12 +1682,13 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                                     seconds,(shown-1)/seconds,longestMs,over25,over40));
                             }
                             PairCapture::restart=0;
+                            if(PairCapture::preview)Runtime::effects[Runtime::aaRow]=Runtime::defaultEffect(Runtime::aaRow);
                             PairCapture::preview=false;
                             PairCapture::pairedRun=false;
                             LightingCapture::enabled=false;capture={};
                             PairCapture::busy=false;
                         }
-                    } else if(discardTrial)OpenXRService::DiscardTrialFrame();
+                    } else if(discardTrial || PairCapture::automatic)OpenXRService::DiscardTrialFrame();
                     else OpenXRService::FinishEye();
 
                     if(!PairCapture::pairedRun)UpdateWeaponMotion(OpenXRService::PrepareDraw());
@@ -1722,6 +1789,8 @@ int D3DService::Initialize() {
     if (!InstallGraphicsHook(presentHook, presentAddress, reinterpret_cast<void*>(PresentDetour), "DXGI Present")) return -1;
     // Method slots verified against installed D3D11 SDK interface definition.
     auto** methods=*reinterpret_cast<void***>(pContext);
+    if(PairCapture::automatic)
+        InstallGraphicsHook(resolveDispatchHook,methods[41],reinterpret_cast<void*>(ResolveDispatch),"Stereo resolve inspection");
     if(LightingCapture::enabled)
         InstallGraphicsHook(bindTrialHook,methods[33],reinterpret_cast<void*>(BindTrial),"HDR target transition");
     if(LightingCapture::enabled)
@@ -1769,11 +1838,13 @@ int D3DService::Uninitialize() {
 #endif
     MenuInput::Shutdown();hudEnabled=false;menuTransform.reset();
     selectedHudTargetKey=nullptr;selectedHudTarget.Reset();
+    pairHud.Reset();pairHudFrame=~0ull;
     hudOverlayTarget.Reset();hudOverlayView.Reset();hudOverlayFrame=~0ull;
     selectedHudView.Reset();selectedHudResource.Reset();selectableSurfaces.clear();hudTransform.reset();
     auditActive=false;auditPending=false;startupSelection=false;autoHudDiscovery=false;
     auditSurfaces.clear();
     LightingCapture::pair={};
+    LightingCapture::exposure={};
     PairCapture::trace={};
     NativeEye::composite={};
     LiveRenderer().Stop();

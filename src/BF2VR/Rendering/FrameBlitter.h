@@ -18,7 +18,7 @@ class FrameBlitter {
     Ptr<ID3D11DeviceContext1> context;
     Ptr<ID3DDeviceContextState> state;
     Ptr<ID3D11VertexShader> vertex;
-    Ptr<ID3D11PixelShader> pixel,identityPixel,hdrPixel;
+    Ptr<ID3D11PixelShader> pixel,identityPixel,hdrPixel,aaPixel,sharpPixel;
     Ptr<ID3D11BlendState> overlayBlend;
     Ptr<ID3D11SamplerState> sampler;
     Ptr<ID3D11Texture2D> copy;
@@ -78,6 +78,41 @@ float4 HdrPS(Vertex v) : SV_Target {
     float3 c=max(image.Sample(linearClamp,v.uv).rgb,0);
     return float4(c/(1+c),1);
 }
+float3 mapped(float2 uv) {
+    float3 c=max(image.SampleLevel(linearClamp,uv,0).rgb,0);
+    return c/(1+c);
+}
+float4 SharpPS(Vertex v) : SV_Target {
+    uint w,h; image.GetDimensions(w,h);
+    float2 dx=float2(1.0/w,0),dy=float2(0,1.0/h);
+    float3 c=mapped(v.uv);
+    float3 avg=.25*(mapped(v.uv+dx)+mapped(v.uv-dx)+mapped(v.uv+dy)+mapped(v.uv-dy));
+    float3 detail=c-avg;
+    float peak=max(abs(detail.r),max(abs(detail.g),abs(detail.b)));
+    return float4(saturate(c+detail*min(.55,.025/max(.0001,peak))),1);
+}
+float brightness(float3 c) { return sqrt(dot(c,float3(.2126,.7152,.0722))); }
+float4 SpatialPS(Vertex v) : SV_Target {
+    uint w,h; image.GetDimensions(w,h);
+    float2 stepUV=1.0/float2(w,h);
+    float2 p=v.uv;
+    float3 base=mapped(p);
+    float m=brightness(base);
+    float a=brightness(mapped(p+stepUV*float2(-1,-1)));
+    float b=brightness(mapped(p+stepUV*float2(1,-1)));
+    float c=brightness(mapped(p+stepUV*float2(-1,1)));
+    float d=brightness(mapped(p+stepUV));
+    float lo=min(m,min(min(a,b),min(c,d)));
+    float hi=max(m,max(max(a,b),max(c,d)));
+    if(hi-lo<max(.025,.1*hi))return float4(base,1);
+    // Follow the edge tangent. Limit the footprint to the current eye.
+    float2 axis=float2(c+d-a-b,a+c-b-d);
+    axis*=stepUV*min(3.0/max(.001,max(abs(axis.x),abs(axis.y))),1.0/(min(abs(axis.x),abs(axis.y))+.04));
+    float3 inner=.5*(mapped(p-axis*.25)+mapped(p+axis*.25));
+    float3 wide=.5*inner+.25*(mapped(p-axis*.75)+mapped(p+axis*.75));
+    float y=brightness(wide);
+    return float4((y<lo || y>hi)?inner:wide,1);
+}
 float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 )";
         Ptr<ID3DBlob> code, error;
@@ -89,6 +124,12 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         if (FAILED(hr)) return hr;
         hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel); if (FAILED(hr)) return hr;
         identityPixel=pixel;
+        code.Reset();error.Reset();
+        if(SUCCEEDED(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"SharpPS","ps_5_0",0,0,&code,&error)))
+            device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&sharpPixel);
+        code.Reset();error.Reset();
+        if(SUCCEEDED(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"SpatialPS","ps_5_0",0,0,&code,&error)))
+            device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&aaPixel);
         code.Reset();error.Reset();
         if(SUCCEEDED(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"HdrPS","ps_5_0",0,0,&code,&error)))
             device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&hdrPixel);
@@ -133,10 +174,10 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         hr=device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&next);
         if(SUCCEEDED(hr))pixel=next;return hr;
     }
-    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,const float* shot=nullptr,float flash=1.f,int color=0) {
+    HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,const float* shot=nullptr,float flash=1.f,int color=0,bool spatialAA=false,bool sharpen=false) {
         if (!context || !output) return E_INVALIDARG;
         const bool pairHdr=typedFormat==DXGI_FORMAT_R11G11B10_FLOAT && stereoEye==-2;
-        if(pairHdr && !hdrPixel)return E_FAIL;
+        if(pairHdr && (!hdrPixel || (spatialAA && !aaPixel) || (sharpen && !sharpPixel)))return E_FAIL;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
             auto& target=blend.RenderTarget[0];
@@ -180,7 +221,7 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 #endif
         context->RSSetViewports(1, &viewport);
         context->IASetInputLayout(nullptr); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(vertex.Get(), nullptr, 0); context->PSSetShader(pairHdr?hdrPixel.Get():pixel.Get(), nullptr, 0);
+        context->VSSetShader(vertex.Get(), nullptr, 0); context->PSSetShader(pairHdr?(sharpen?sharpPixel.Get():spatialAA?aaPixel.Get():hdrPixel.Get()):pixel.Get(), nullptr, 0);
         context->GSSetShader(nullptr, nullptr, 0); context->HSSetShader(nullptr, nullptr, 0); context->DSSetShader(nullptr, nullptr, 0);
         ID3D11ShaderResourceView* srv = source.Get(); context->PSSetShaderResources(0, 1, &srv);
         ID3D11Buffer* constants=pixelConstants.Get();context->PSSetConstantBuffers(0,1,&constants);

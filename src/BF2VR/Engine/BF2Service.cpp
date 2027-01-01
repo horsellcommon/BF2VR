@@ -114,6 +114,12 @@ void ApplyEffects(WorldRenderSettings* world,bool enable) {
     }
     if(post) {
         lens.Update(post->lensDistortion,off(4));
+        static bool loggedStereoLens=false;
+        if(!PairCapture::preview)loggedStereoLens=false;
+        else if(!loggedStereoLens) {
+            Logging::Log(std::format("[PairXR] lensDistortion={} screenSpaceRaytrace={}",post->lensDistortion,post->screenSpaceRaytrace));
+            loggedStereoLens=true;
+        }
         const bool noDof=off(5);
         dof.Update(post->forceDofEnable,noDof);
         strength.Update(post->forceDofBlurFactor,noDof);
@@ -130,7 +136,14 @@ void UpdateVisuals(bool enable) {
     }
     ApplyEffects(world,enable);
     const float desired=Runtime::taaPercent.load()/100.f;
-    const bool applied=taa.Update(world,enable,desired);
+    const bool applied=taa.Update(world,enable && !(PairCapture::preview && !OpenXRService::aaOffPair),desired);
+    static bool recorded=false;
+    if(!PairCapture::preview)recorded=false;
+    if(PairCapture::preview && world && !recorded) {
+        recorded=true;
+        Logging::Log(std::format("[PairXR] Game AA={} rejection={} motionBlur={} postAvailable={}",
+            world->postProcessAaMode,world->aaDisocclusionFactor,world->motionBlurEnable,Runtime::postAvailable.load()));
+    }
     if(Runtime::visualEnabled.exchange(applied)!=applied)
         Logging::Log(applied?"[VISUAL] TAA rejection override active":"[VISUAL] TAA override inactive");
 }
@@ -1416,7 +1429,14 @@ void InspectViewInput(safetyhook::Context& ctx) {
                 Logging::Log("[ViewPair] No active pose, skipped");
                 return;
             }
-            if(PairCapture::pairedRun)PairCapture::activePose=OpenXRService::poseRevision;
+            if(PairCapture::pairedRun) {
+                PairCapture::activePose=OpenXRService::poseRevision;
+                if(startupLift.Sample(OpenXRService::xrFrameState.predictedDisplayTime*1e-9,
+                    BF2Service::headCenterMatrix.o.y,OpenXRService::poseTracked && OpenXRService::xrFocused))
+                    cameraAnchor.Recenter();
+                // Paired views bypass PrepareCamera. Apply the settings once for both eyes.
+                UpdateVisuals(Runtime::cameraEnabled && !Runtime::desktopAuditOnly);
+            }
             auto anchor=cameraAnchor;
             auto native=pairScratch.views[0].read<Matrix4>(0);
             firstEye=0; // Keep each renderer history attached to one physical eye.
@@ -1426,6 +1446,7 @@ void InspectViewInput(safetyhook::Context& ctx) {
                 Logging::Log("[ViewPair] Invalid camera, skipped");
                 return;
             }
+            if(PairCapture::preview)cameraAnchor=anchor;
         }
         // Hold slot zero fixed so we can match the same weapon landmarks across trials.
         if(PairCapture::samePose)trialPoses[1]=trialPoses[0];
@@ -1533,6 +1554,19 @@ void InspectViewList(safetyhook::Context& ctx) {
                         return;
                     }
                     PairCapture::framing[slot]={f.angleLeft,f.angleRight,f.angleUp,f.angleDown};
+                }
+                if(PairCapture::preview) {
+                    std::lock_guard lock(Runtime::mutex);
+                    if(PairCapture::activePose.load()==OpenXRService::poseRevision) {
+                        hudCameraValid=cameraAnchor.Native(hudNative);
+                        hudEye=trialPoses[0];
+                        read(list+0x330,hudSourceProjection);
+                        hudProjection=hudSourceProjection;
+                        hudTrial=false;
+                        hudProjectionValid=true;
+                        BF2Service::projectionRevision=OpenXRService::poseRevision;
+                        BF2Service::projectionEye=OpenXRService::RenderEye();
+                    }
                 }
                 PairCapture::verifiedPose=PairCapture::activePose.load();
                 PairCapture::verified=frame;

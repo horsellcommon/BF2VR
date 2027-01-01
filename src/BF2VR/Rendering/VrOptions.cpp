@@ -1,3 +1,4 @@
+#include <PairCapture.h>
 #include <VrOptions.h>
 #include <WeaponProbe.h>
 #include <FrameBlitter.h>
@@ -243,6 +244,7 @@ bool VrOptions::Key(UINT message,WPARAM key,LPARAM flags) {
     }
     if(page==2 && (key=='R' || key==VK_LEFT || key==VK_RIGHT || key==VK_RETURN)) {
         const int i=selected;
+        if(i==Runtime::aaRow && PairCapture::preview)return;
         if(message==WM_KEYDOWN && key!=VK_RETURN && (key=='R' || Available(i))) {
             if(i==3) Runtime::taaPercent=key=='R'?100:std::clamp(Runtime::taaPercent.load()+(key==VK_LEFT?-25:25),0,100);
             else Runtime::effects[i]=key=='R'?Runtime::defaultEffect(i):int(key==VK_LEFT);

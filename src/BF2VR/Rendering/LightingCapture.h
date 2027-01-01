@@ -3,6 +3,8 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <array>
+#include <algorithm>
+#include <cmath>
 #include <format>
 #include <atomic>
 #include <filesystem>
@@ -17,18 +19,65 @@ inline std::atomic_bool enabled{},ready{};
 inline std::vector<unsigned> pixels;
 inline constexpr unsigned imagePixels=side*side;
 inline bool lateSaved=false;
+// Compare sparse green-channel HDR percentiles without blocking the render thread.
+struct ExposureGate {
+    ComPtr<ID3D11Texture2D> sample;
+    bool pending=false,ready=false;
+    float ratio=0;
+    bool Check(ID3D11DeviceContext* ctx,ID3D11Texture2D* left,ID3D11Texture2D* right) {
+        if(ready)return true;
+        if(!sample) {
+            ComPtr<ID3D11Device> dev;ctx->GetDevice(&dev);
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=32;d.Height=16;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+            d.Format=DXGI_FORMAT_R11G11B10_FLOAT;d.Usage=D3D11_USAGE_STAGING;
+            d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            if(FAILED(dev->CreateTexture2D(&d,nullptr,&sample)))return false;
+        }
+        if(pending) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if(FAILED(ctx->Map(sample.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m)))return false;
+            unsigned values[2][256]{};
+            for(unsigned y=0;y<16;++y) {
+                auto row=reinterpret_cast<const unsigned*>(static_cast<const char*>(m.pData)+y*m.RowPitch);
+                for(unsigned x=0;x<32;++x)values[x/16][16*y+x%16]=(row[x]>>11)&2047;
+            }
+            ctx->Unmap(sample.Get(),0);
+            pending=false;
+            auto level=[](unsigned* v) {
+                std::nth_element(v,v+204,v+256);
+                unsigned g=v[204],e=g>>6;
+                return e && e<31?std::ldexp(1.f+(g&63)/64.f,int(e)-15):0.f;
+            };
+            float a=level(values[0]),b=level(values[1]);
+            ratio=a>0?b/a:0;
+            if(ratio>.90f && ratio<1.11f)return ready=true;
+        }
+        for(unsigned y=0;y<4;++y)for(unsigned x=0;x<4;++x) {
+            unsigned u=268+x*540,v=268+y*540;
+            D3D11_BOX box{u,v,0,u+4,v+4,1};
+            for(unsigned eye=0;eye<2;++eye)
+                ctx->CopySubresourceRegion(sample.Get(),0,eye*16+4*x,4*y,0,eye?right:left,0,&box);
+        }
+        pending=true;
+        return false;
+    }
+};
+inline ExposureGate exposure;
 struct Pair {
     std::array<ComPtr<ID3D11Texture2D>,4> copies;
     unsigned count{},wait{},offset{},serial{};
-    uintptr_t first{};
+    uintptr_t first{},resolved{};
+    unsigned resolvedCopies=0;
     bool sealed=false, late=false;
     unsigned boundaries=0,switches=0;
+    bool capped=false,sharedTone=false;
     // Keep the two early outputs as controls. Sample the shared HDR surface
     // again just before lighting overwrites it and before tone mapping reads it.
     void Boundary(ID3D11DeviceContext* ctx,bool tone,unsigned frame,unsigned age,ID3D11RenderTargetView* clearing=nullptr,bool switching=false) {
         const unsigned index=tone?3:2;
         if(!enabled || sealed || age!=offset || frame!=serial || count!=(tone?2u:1u) ||
-            (!PairCapture::pairedRun && pixels.size()<4*imagePixels) || (switching ? switches>=12 : (boundaries & (1u<<index))))return;
+            (!PairCapture::pairedRun && pixels.size()<4*imagePixels) || (!switching && (boundaries & (1u<<index))))return;
         ComPtr<ID3D11Resource> resource;
         if(tone) {
             ComPtr<ID3D11ShaderResourceView> input;
@@ -54,7 +103,10 @@ struct Pair {
         texture->GetDesc(&d);
         if(d.Width!=side || d.Height!=side || d.Format!=DXGI_FORMAT_R11G11B10_FLOAT ||
             d.ArraySize!=1 || d.SampleDesc.Count!=1)return;
-        if(clearing && reinterpret_cast<uintptr_t>(texture.Get())!=first)return;
+        if(clearing && reinterpret_cast<uintptr_t>(texture.Get())!=(resolved?resolved:first))return;
+        // Allow late transparent draws, but bound the diagnostic copy cost.
+        if(switching && switches>=24){capped=true;return;}
+        if(tone)sharedTone=reinterpret_cast<uintptr_t>(texture.Get())==first;
         auto& dst=copies[index];
         if(!dst) {
             ComPtr<ID3D11Device> dev;
@@ -69,6 +121,7 @@ struct Pair {
         ctx->CopySubresourceRegion(dst.Get(),0,0,0,0,texture.Get(),0,nullptr);
         boundaries|=1u<<index;
         if(switching)++switches;
+        if(!tone && resolved && clearing)++resolvedCopies;
         if(!PairCapture::preview)Logging::Log(std::format("[Lighting] before={} offset={} sameResource={}",
             tone?"tone":switching?"unbind":clearing?"clear":"second",age,reinterpret_cast<uintptr_t>(texture.Get())==first));
     }

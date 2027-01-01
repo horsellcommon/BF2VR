@@ -200,11 +200,13 @@ int main() {
                 if(j==1) {
                     capture.Boundary(context.Get(),false,123,1,hdrView.Get(),true);
                     require(capture.switches==1,"first target transition");
+                    for(int t=1;t<12;++t)capture.Boundary(context.Get(),false,123,1,hdrView.Get(),true);
                     const float intermediate[4]={.5f,0,0,1};
                     context->ClearRenderTargetView(hdrView.Get(),intermediate);
                     capture.Boundary(context.Get(),false,123,1,pair[0].output.Get());
-                    require(capture.switches==1,"ignore unrelated clear");
+                    require(capture.switches==12,"ignore unrelated clear");
                     capture.Boundary(context.Get(),false,123,1,hdrView.Get(),true);
+                    require(capture.switches==13 && !capture.capped,"retain late first-eye pass");
                     const float black[4]={};
                     context->ClearRenderTargetView(hdrView.Get(),black);
                     capture.Boundary(context.Get(),false,123,1);
@@ -227,6 +229,24 @@ int main() {
                 LC::lateSaved && LC::pixels[2*LC::imagePixels]==896 && LC::pixels.back()==960,"same-target HDR draws preserved independently");
             LC::ready=false;
             context->ClearState();
+            LC::ExposureGate gate;
+            ComPtr<ID3D11Texture2D> second;
+            ComPtr<ID3D11RenderTargetView> secondView;
+            require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&second)) &&
+                    SUCCEEDED(device->CreateRenderTargetView(second.Get(),nullptr,&secondView)),"second exposure fixture");
+            const float dim[4]={.25f,.25f,.25f,1}, bright[4]={1,1,1,1};
+            context->ClearRenderTargetView(hdrView.Get(),dim);
+            context->ClearRenderTargetView(secondView.Get(),bright);
+            for(int i=0;i<45 && gate.ratio==0;++i) {
+                require(!gate.Check(context.Get(),hdr.Get(),second.Get()),"reject unmatched exposure");
+                context->Flush();Sleep(5);
+            }
+            require(gate.ratio==4,"measure HDR imbalance");
+            context->ClearRenderTargetView(secondView.Get(),dim);
+            for(int i=0;i<45 && !gate.ready;++i) {
+                gate.Check(context.Get(),hdr.Get(),second.Get());context->Flush();Sleep(5);
+            }
+            require(gate.ready && gate.ratio==1,"balanced eyes start immediately");
         }
 #ifdef BF2VR_DIAGNOSTICS
         {
@@ -1288,6 +1308,27 @@ int main() {
         require(hdrReadback.rgb[(8*32+4)*3]==255 && hdrReadback.alpha[8*32+4]==128 &&
                 hdrReadback.rgb[(8*32+27)*3+1]==255 && hdrReadback.alpha[8*32+27]==0,
                 "native HUD-format conversion preserves fractional and zero alpha");
+        {
+            auto d=hdrDesc;d.Width=32;d.Height=16;d.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+            std::array<unsigned,512> edge{};
+            for(int y=0;y<16;++y)for(int x=0;x<32;++x)
+                if(x>8+y)edge[y*32+x]=960u|(960u<<11)|(480u<<22);
+            D3D11_SUBRESOURCE_DATA data{edge.data(),128,0};
+            ComPtr<ID3D11Texture2D> scene;
+            require(SUCCEEDED(device->CreateTexture2D(&d,&data,&scene)),"AA edge texture");
+            BF2VR::EyePixels samples[3];
+            for(int k=0;k<3;++k)
+                require(blitter.Copy(scene.Get(),d.Format,target.Get(),32,16,1,nullptr,false,-2,nullptr,1,0,k==1)==S_OK &&
+                    SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),samples[k])),"AA toggle draw");
+            require(samples[0].rgb==samples[2].rgb && samples[0].rgb!=samples[1].rgb &&
+                samples[1].rgb[0]==0 && samples[1].rgb[90]==samples[0].rgb[90],"AA softens edge, preserves flats and restores baseline");
+            BF2VR::EyePixels sharp;
+            require(blitter.Copy(scene.Get(),d.Format,target.Get(),32,16,1,nullptr,false,-2,nullptr,1,0,false,true)==S_OK &&
+                SUCCEEDED(BF2VR::ReadEyePixels(device.Get(),context.Get(),target.Get(),sharp)) &&
+                sharp.rgb[9*3]>samples[0].rgb[9*3] && sharp.rgb[90]==samples[0].rgb[90] &&
+                sharp.rgb[0]==0,"Sharpen increases edge contrast and preserves flats");
+        }
+        require(blitter.Copy(hdr.Get(),hdrDesc.Format,target.Get(),32,16)==S_OK,"restore HUD fixture after AA");
         D3D11_TEXTURE2D_DESC hudDesc{};hudDesc.Width=32;hudDesc.Height=16;hudDesc.MipLevels=hudDesc.ArraySize=1;
         hudDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;hudDesc.SampleDesc.Count=1;hudDesc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
         std::vector<unsigned> hudPixels(32*16,0x800000ff);D3D11_SUBRESOURCE_DATA hudData{hudPixels.data(),32*4,0};
