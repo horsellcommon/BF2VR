@@ -181,6 +181,7 @@ bool OpenXRService::Release(int chain) {
     return true;
 }
 bool OpenXRService::PrepareDraw() {
+    if(activeTicket) return false;
     if (!xrRunning || xrExiting) return false;
     if (!cycle.begun) {
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO}; xrFrameState = {XR_TYPE_FRAME_STATE};
@@ -283,7 +284,47 @@ void OpenXRService::UpdatePose() {
     auto fov = views[repeatPair ? 0 : cycle.eye].fov;
     BF2Service::projMatrix = fromFOV(fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown);
 }
+bool OpenXRService::PreparePair(StereoPair& pair) {
+    if(cycle.begun || activeTicket || !PrepareDraw()) return false;
+    if(repeatPair || sourcePair || focusPair || !Acquire(1)) {
+        if(!repeatPair && !sourcePair && !focusPair) xrExiting=true;
+        EndFrame(false);
+        return false;
+    }
+    auto* left=EyeTarget();
+    auto* right=targets[1][imageIndices[1]];
+    if(!left || !right || left==right) {
+        EndFrame(false);
+        return false;
+    }
+    // Both cameras use the runtime's asymmetric FOV for this prediction.
+    // Never apply the AER desktop width compensation to a native pair.
+    nativeFovValid[0]=nativeFovValid[1]=false;
+    projectionViews[1]=projectionViews[0];
+    projectionViews[1].pose=views[1].pose;
+    projectionViews[1].fov=views[1].fov;
+    projectionViews[1].subImage.swapchain=swapchains[1];
+    activeTicket=++nextTicket;
+    pair={activeTicket,xrFrameState.predictedDisplayTime,views,{left,right}};
+    return true;
+}
+
+bool OpenXRService::FinishPair(uint64_t ticket,uint64_t simulationFrame,
+                               std::array<uint64_t,2> completedFrames,const std::array<XrFovf,2>* sourceFov) {
+    if(!activeTicket || ticket!=activeTicket) return false;
+    const bool complete=simulationFrame && completedFrames[0]==simulationFrame &&
+        completedFrames[1]==simulationFrame && !xrExiting && writable[0] && writable[1];
+    nativeFovValid[0]=nativeFovValid[1]=false;
+    if(complete && sourceFov) {
+        nativeFovs=*sourceFov;
+        nativeFovValid[0]=nativeFovValid[1]=true;
+        for(unsigned i=0;i<2;++i)projectionViews[i].fov=nativeFovs[i];
+    }
+    return EndFrame(complete) && complete;
+}
+
 bool OpenXRService::FinishEye() {
+    if(activeTicket) return false;
     renderReady = false;
     if (!cycle.begun || !cycle.acquired) return false;
     if (!Release(cycle.eye)) { xrExiting = true; return false; }
@@ -292,6 +333,7 @@ bool OpenXRService::FinishEye() {
     return false;
 }
 bool OpenXRService::EndFrame(bool submit) {
+    activeTicket=0;
     renderReady = false;
     bool released = true;
     for (int i = 0; i < 3; ++i) if (!Release(i)) released = false;

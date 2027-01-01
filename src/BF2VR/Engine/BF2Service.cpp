@@ -10,7 +10,11 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 // GNU General Public License for more details.
 
+#include <ViewTrace.h>
+#include <ViewPairTrial.h>
+#include <PairCapture.h>
 #include <Engine/BF2Service.h>
+#include <NativeEye.h>
 #include <OpenXRService.h>
 #include <Classes.h>
 #include <Logging.h>
@@ -146,6 +150,7 @@ bool tracing=false;
 #endif
 StartupLift startupLift;
 RenderView* anchorOwner=nullptr;
+thread_local bool pairPending=false;
 Matrix4 hudNative{},hudEye{},hudProjection{},hudSourceProjection{};bool hudCameraValid=false,hudProjectionValid=false,hudTrial=false;
 }
 
@@ -200,6 +205,9 @@ RenderView* BF2Service::PrepareCamera(RenderView* a2) {
     if (Runtime::projectionEnabled && Runtime::nativeSubmissionFov && isValidPtr(settings) &&
         (settings->forceFov == -1.f || (fovSnapshots.count(settings) && settings->forceFov==appliedFov)) && std::isfinite(settings->resolutionScale) &&
         settings->resolutionScale >= .25f && settings->resolutionScale <= 2.f) {
+        const auto scaleRequest=NativeEye::request.load();
+        if(scaleRequest!=0 && NativeEye::trial.Step(settings,settings->resolutionScale,scaleRequest))
+            Logging::Log(std::format("[NativeEye] engine scale {} -> {}",scaleRequest>0?NativeEye::trial.prior:NativeEye::trial.applied,settings->resolutionScale));
         fovSnapshots.try_emplace(settings,settings->forceFov);
         appliedFov=Runtime::cameraFov.load();
         if(settings->forceFov!=appliedFov) settings->forceFov=appliedFov;
@@ -1295,7 +1303,9 @@ Matrix4* BF2Service::ProjectionOverride(RenderView* view, Matrix4* output, void*
     // Generate native depth first, outside the shared lock. The engine applies
     // its own depth conversion later; a complete reverse-Z XR matrix here
     // would be converted twice.
+    ViewTrace::Observe(view,camera,view==cachedMainView.load(),_ReturnAddress());
     Matrix4* result = projectionHook.call<Matrix4*>(view, output, camera);
+    if(pairPending)return result; // Trial transforms already applied at the early view hook.
     if (!Runtime::enabled || !Runtime::cameraEnabled || !Runtime::projectionEnabled || view != cachedMainView.load()) return result;
     std::lock_guard lock(Runtime::mutex);
     auto* renderer = GameRenderer::GetInstance();
@@ -1342,8 +1352,237 @@ Matrix4* BF2Service::ProjectionOverride(RenderView* view, Matrix4* output, void*
     return result;
 }
 
+namespace {
+// Snapshot the completed view list before the renderer advances its frame counter.
+// The saved image is older than this build, so require both the call and its continuation.
+safetyhook::MidHook viewListProbe,viewInputProbe;
+struct ViewInputSample {
+    unsigned count{},frame{};
+    uintptr_t source{},previous{};
+    unsigned char data[0x1050]{};
+};
+thread_local ViewInputSample inputSample;
+thread_local ViewPairTrial pairScratch;
+std::atomic_uint listCalls{};
+constexpr unsigned pairStart=180, pairLength=24, pairLast=pairStart+pairLength-1;
+thread_local unsigned confirmedPairs=0, lastPairFrame=0;
+thread_local Matrix4 trialPoses[2]{};
+thread_local unsigned appliedMask=0;
+thread_local int firstEye=0;
+thread_local bool halfBaseline=false, trimWeapon=false;
+void InspectViewInput(safetyhook::Context& ctx) {
+    if(ctx.rcx!=reinterpret_cast<uintptr_t>(GameRenderer::GetInstance()) ||
+       *reinterpret_cast<const uintptr_t*>(ctx.rsp)!=GameAddress(0x1414fe8b8))return;
+    static std::atomic_uint calls{};
+    if(!Runtime::enabled)return;
+    if(auto mode=PairCapture::restart.exchange(0)) {
+        calls=pairStart-1;
+        listCalls=pairStart-1;
+        confirmedPairs=lastPairFrame=0;
+        PairCapture::samePose=mode==1;
+        halfBaseline=mode==3;trimWeapon=mode==4 || mode==5;
+        ViewTrace::pairTrial=true;
+    }
+    if(calls.load()>=pairLast && !PairCapture::preview)return;
+    auto& snapshot=inputSample;
+    snapshot.count=0;
+    const auto n=++calls;
+    if(n!=1 && n!=60 && n!=120 && n<pairStart)return;
+    if(ctx.rcx!=reinterpret_cast<uintptr_t>(GameRenderer::GetInstance()) ||
+       !IsReadable(reinterpret_cast<void*>(ctx.rcx),0x790) ||
+       unsigned(ctx.rdx)!=1 || !IsReadable(reinterpret_cast<void*>(ctx.r8),sizeof(snapshot.data))) {
+        Logging::Log(std::format("[ViewInput] skipped sample={} count={}",n,unsigned(ctx.rdx)));
+        return;
+    }
+    snapshot.source=ctx.r8;
+    memcpy(&snapshot.previous,reinterpret_cast<void*>(ctx.rcx+0x538),8);
+    memcpy(&snapshot.frame,reinterpret_cast<void*>(ctx.rcx+0x788),4);
+    memcpy(snapshot.data,reinterpret_cast<void*>(ctx.r8),sizeof(snapshot.data));
+    snapshot.count=1;
+    // Continue only after a verified pair on the immediately preceding engine frame.
+    if(n==pairStart ? ViewTrace::pairTrial.exchange(false) :
+       (n>pairStart && confirmedPairs==n-pairStart && snapshot.frame==lastPairFrame+1)) {
+        unsigned priorCount{};
+        memcpy(&priorCount,reinterpret_cast<void*>(ctx.rcx+0x530),4);
+        if(priorCount!=(n==pairStart?1u:2u) || !snapshot.previous || snapshot.previous==ctx.r8 ||
+           !pairScratch.prepare(reinterpret_cast<void*>(ctx.r8))) {
+            Logging::Log("[ViewPair] Input did not match the single-view baseline, skipped");
+            return;
+        }
+        std::array<XrView,2> eyes{};
+        {
+            std::lock_guard lock(Runtime::mutex);
+            if(!OpenXRService::SnapshotEyes(eyes)) {
+                Logging::Log("[ViewPair] No active pose, skipped");
+                return;
+            }
+            if(PairCapture::pairedRun)PairCapture::activePose=OpenXRService::poseRevision;
+            auto anchor=cameraAnchor;
+            auto native=pairScratch.views[0].read<Matrix4>(0);
+            firstEye=0; // Keep each renderer history attached to one physical eye.
+            const float units=Runtime::worldUnitsPerMeter.load();
+            if(!anchor.Apply(native,fromOpenXR(eyes[firstEye]),BF2Service::headCenterMatrix,trialPoses[0],units) ||
+               !anchor.PreviewEye(fromOpenXR(eyes[1-firstEye]),BF2Service::headCenterMatrix,trialPoses[1],units)) {
+                Logging::Log("[ViewPair] Invalid camera, skipped");
+                return;
+            }
+        }
+        // Hold slot zero fixed so we can match the same weapon landmarks across trials.
+        if(PairCapture::samePose)trialPoses[1]=trialPoses[0];
+        else if(halfBaseline) {
+            const auto& a=trialPoses[0].o;
+            auto& b=trialPoses[1].o;
+            b.x=(a.x+b.x)*.5f;
+            b.y=(a.y+b.y)*.5f;
+            b.z=(a.z+b.z)*.5f;
+        }
+        PairCapture::quarantine.store(3);
+        appliedMask=0;
+        if(n==pairLast || PairCapture::pairedRun) {
+            if(trimWeapon) {
+                const auto& a=trialPoses[0].o;
+                const auto& b=trialPoses[1].o;
+                float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+                PairCapture::weaponTrim=.25f*std::sqrt(x*x+y*y+z*z);
+            }
+            PairCapture::trigger=snapshot.frame;
+        }
+        if(!PairCapture::preview)Logging::Log(std::format("[ViewPair] Paired camera trial, first eye={}",firstEye));
+        // Change only the builder's volatile arguments, leaving the caller intact.
+        pairPending=true;
+        ctx.r8=reinterpret_cast<uintptr_t>(pairScratch.views.data());
+        ctx.rdx=2;
+    }
+}
+void CompareViewInput(uintptr_t list,unsigned frame) {
+    auto& snapshot=inputSample;
+    if(!snapshot.count || snapshot.frame!=frame)return;
+    snapshot.count=0;
+    const auto* data=snapshot.data;
+    const auto* built=reinterpret_cast<const unsigned char*>(list);
+    auto equal=[&](size_t offset,size_t size){return !memcmp(data+offset,built+offset,size);};
+    uintptr_t begin{},end{},custom{},output{};
+    unsigned short rect[4]{};
+    int index{};
+    memcpy(&begin,data+0x9e0,8);memcpy(&end,data+0x9e8,8);
+    memcpy(&custom,data+0xf00,8);memcpy(&output,data+0xf10,8);
+    memcpy(rect,data+0xf18,8);memcpy(&index,data+0xf20,4);
+    Logging::Log(std::format("[ViewInput] frame={} separate={} reused={} aligned={} emptyList={} custom={} output={} index={} rect={},{},{}x{}",
+        frame,snapshot.source!=list,snapshot.previous==list,snapshot.source%16==0,begin==end,custom!=0,output!=0,index,
+        rect[0],rect[1],rect[2],rect[3]));
+    Logging::Log(std::format("[ViewInput] unchanged matrices first={} prior={} third={} projection={} outputRef={} inputUnmodified={}",
+        equal(0,64),equal(0x4f0,64),equal(0xa00,64),equal(0x330,64),equal(0xf10,8),
+        IsReadable(reinterpret_cast<void*>(snapshot.source),sizeof(snapshot.data)) &&
+        !memcmp(data,reinterpret_cast<void*>(snapshot.source),sizeof(snapshot.data))));
+}
+void InspectViewList(safetyhook::Context& ctx) {
+    const bool paired=pairPending;
+    if(paired) {
+        pairPending=false;
+    }
+    auto& calls=listCalls;
+    if(!paired && (!Runtime::enabled || (calls.load()>=pairLast+2 && calls.load()!=pairStart+confirmedPairs-1)))return;
+    const unsigned n=++calls;
+    if(!paired && n!=1 && n!=60 && n!=120 && n<pairStart)return;
+    if(paired || n>=pairStart) {
+        std::lock_guard lock(Runtime::mutex);
+        auto* previous=BF2Service::cachedMainView.load();
+        BF2Service::RefreshMainView();
+        if(previous && anchorOwner==previous)anchorOwner=BF2Service::cachedMainView.load();
+    }
+    const auto base=ctx.rbx;
+    if(!base || base!=reinterpret_cast<uintptr_t>(GameRenderer::GetInstance()) ||
+       !IsReadable(reinterpret_cast<void*>(base),0x2630))return;
+    auto read=[]<typename T>(uintptr_t addr,T& value){memcpy(&value,reinterpret_cast<void*>(addr),sizeof(T));};
+    unsigned count{},frame{};
+    uintptr_t list{},outputs{},end{},capacity{};
+    read(base+0x530,count);read(base+0x538,list);read(base+0x788,frame);
+    read(base+0x2618,outputs);read(base+0x2620,end);read(base+0x2628,capacity);
+    auto slots=[&](uintptr_t limit)->int {
+        if(!outputs || limit<outputs || limit-outputs>64*0x228 || (limit-outputs)%0x228)return -1;
+        return int((limit-outputs)/0x228);
+    };
+    if(!PairCapture::preview)Logging::Log(std::format("[ViewList] sample={} frame={} count={} possibleOutputs={} possibleCapacity={}",
+        n,frame,count,slots(end),slots(capacity)));
+    if(!count || count>8 || !IsReadable(reinterpret_cast<void*>(list),count*0x1050))return;
+    if(paired) {
+        bool posesMatch=false;
+        if(count==2) {
+            Matrix4 left{},right{};
+            read(list,left);read(list+0x1050,right);
+            posesMatch=appliedMask==3 && SameRigid(left,trialPoses[0]) && SameRigid(right,trialPoses[1]);
+            float dx=left.o.x-right.o.x,dy=left.o.y-right.o.y,dz=left.o.z-right.o.z;
+            if(!PairCapture::preview)Logging::Log(std::format("[ViewPair] earlyMask={} matchFirst={} matchSecond={} separation={:.5f}",
+                appliedMask,SameRigid(left,trialPoses[0]),SameRigid(right,trialPoses[1]),std::sqrt(dx*dx+dy*dy+dz*dz)));
+        }
+        uintptr_t a{},b{};
+        if(count==2) {
+            read(list+0xf10,a);
+            read(list+0x1050+0xf10,b);
+        }
+        if(posesMatch && frame==inputSample.frame && ViewPairTrial::distinct(outputs,end,capacity,a,b)) {
+            ++confirmedPairs;
+            lastPairFrame=frame;
+            if(PairCapture::pairedRun) {
+                for(unsigned slot=0;slot<2;++slot) {
+                    Matrix4 proj{}; XrFovf f{};
+                    read(list+slot*0x1050+0x330,proj);
+                    if(!fovFromProjection(proj,f) || f.angleLeft>-.35f || f.angleRight<.35f ||
+                       f.angleUp<.35f || f.angleDown>-.35f) {
+                        Logging::Log("[PairXR] Invalid source projection");
+                        return;
+                    }
+                    PairCapture::framing[slot]={f.angleLeft,f.angleRight,f.angleUp,f.angleDown};
+                }
+                PairCapture::verifiedPose=PairCapture::activePose.load();
+                PairCapture::verified=frame;
+            }
+        }
+        if(!PairCapture::preview)Logging::Log(std::format("[ViewPair] confirmed={}/{}",confirmedPairs,pairLength));
+        if(!PairCapture::preview)Logging::Log(std::format("[ViewPair] frame={} sameFrame={} distinctOutputs={} count={}",
+            frame,frame==inputSample.frame,ViewPairTrial::distinct(outputs,end,capacity,a,b),count));
+    }
+    if(count==1)CompareViewInput(list,frame);
+    for(unsigned i=0;i<count;++i) {
+        auto record=list+0x1050*i;
+        uintptr_t output{},custom{};
+        unsigned short rect[4]{};
+        int index{};
+        read(record+0xf00,custom);read(record+0xf10,output);
+        read(record+0xf18,rect);read(record+0xf20,index);
+        if(!PairCapture::preview)Logging::Log(std::format("[ViewList] slot={} rect={},{},{}x{} indexedOutput={} custom={} index={}",
+            i,rect[0],rect[1],rect[2],rect[3],outputs!=0 && output==outputs+i*0x228,custom!=0,index));
+    }
+}
+void InstallViewListProbe() {
+    const unsigned char expected[]={0xe8,0xf8,0x96,0,0,0xff,0x83,0x88,7,0,0,0x48,0x8d,0x8b,0x78,6,0,0};
+    auto* call=reinterpret_cast<unsigned char*>(GameAddress(0x1414fe8b3));
+    if(!IsReadable(call,sizeof(expected)) || memcmp(call,expected,sizeof(expected))) {
+        Logging::Log("[ViewList] Unexpected view builder layout, skipped");
+        return;
+    }
+    auto result=safetyhook::MidHook::create(call+5,InspectViewList);
+    if(result)viewListProbe=std::move(*result);
+    Logging::Log(result?"[ViewList] Observation enabled":"[ViewList] Observation unavailable");
+    const unsigned char setup[]={0x8b,0x94,0x24,0xa0,0,0,0,0x4c,0x8b,0xc6,0x48,0x8b,0xcb};
+    if(!result || !IsReadable(call-sizeof(setup),sizeof(setup)) || memcmp(call-sizeof(setup),setup,sizeof(setup))) {
+        Logging::Log("[ViewInput] Unexpected setup, skipped");
+        return;
+    }
+    const unsigned char entry[]={0x48,0x8b,0xc4,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57};
+    auto* builder=reinterpret_cast<unsigned char*>(GameAddress(0x141507fb0));
+    if(!IsReadable(builder,sizeof(entry)) || memcmp(builder,entry,sizeof(entry))) {
+        Logging::Log("[ViewInput] Builder entry mismatch, skipped");
+        return;
+    }
+    auto before=safetyhook::MidHook::create(builder,InspectViewInput);
+    if(before)viewInputProbe=std::move(*before);
+    Logging::Log(before?"[ViewInput] Observation enabled":"[ViewInput] Observation unavailable");
+}
+}
 int BF2Service::Initialize() {
     if (!ValidateGameAddresses()) return -1;
+    if(ViewTrace::enabled || PairCapture::automatic)InstallViewListProbe();
     RefreshMainView();
     // The inspected routine takes (RenderView*, Matrix4* output, camera*) and
     // returns output. Reject a mismatched prologue instead of trusting the RVA.
@@ -1357,6 +1596,20 @@ int BF2Service::Initialize() {
     Logging::Log("[BF2] Projection-generator hook installed; late source-copy/epilogue overrides removed");
     auto* earlyAddress = reinterpret_cast<void*>(OFFSETEARLYVIEW);
     auto early = safetyhook::MidHook::create(earlyAddress, [](safetyhook::Context& ctx) {
+        if(pairPending && Runtime::enabled) {
+            auto* renderer=GameRenderer::GetInstance();
+            if(!isValidPtr(renderer))return;
+            const auto start=reinterpret_cast<uintptr_t>(renderer->renderView);
+            if(ctx.rcx!=start && ctx.rcx!=start+0x1050)return;
+            auto* candidate=reinterpret_cast<RenderView*>(ctx.rcx);
+            if(!isValidPtr(candidate))return;
+            const unsigned slot=ctx.rcx==start?0:1;
+            candidate->transform=trialPoses[slot];
+            *reinterpret_cast<uint32_t*>(ctx.rcx+0xf0)|=9u;
+            ctx.r8|=9u;
+            appliedMask|=1u<<slot;
+            return;
+        }
         // Compare addresses only before the lock: never dereference the cached view.
         if (!Runtime::enabled || !Runtime::cameraEnabled || reinterpret_cast<RenderView*>(ctx.rcx) != cachedMainView.load()) return;
         std::lock_guard lock(Runtime::mutex);
@@ -1387,6 +1640,11 @@ int BF2Service::Initialize() {
 }
 
 void BF2Service::RestoreVisualSettings() {
+    NativeEye::request=-1.f;
+    if(auto* game=GameRenderer::GetInstance(); NativeEye::trial.owner && isValidPtr(game)) {
+        auto* current=game->gameRenderSettings;
+        if(isValidPtr(current)) NativeEye::trial.Step(current,current->resolutionScale,-1.f);
+    }
     // Keep pass-through hooks alive: callbacks may have entered before disable.
     for (const auto& [settings, original] : fovSnapshots) if (isValidPtr(GameRenderer::GetInstance()) && GameRenderer::GetInstance()->gameRenderSettings == settings && isValidPtr(settings) && settings->forceFov==appliedFov) settings->forceFov = original;
     UpdateVisuals(false);

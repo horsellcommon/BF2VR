@@ -11,6 +11,7 @@
 #include <fstream>
 #include <filesystem>
 #include <CameraAnchor.h>
+#include <PairCapture.h>
 #include <InfantrySections.h>
 #include <DirectXMath.h>
 
@@ -802,7 +803,18 @@ void CS(uint i:SV_GroupIndex) {
     if(localView && dx.w==2) {
         // Native pose after a square resize. Keep the game vertical FOV (including
         // ADS), depth and animation. Correct only the cached horizontal aspect.
+        // Shift the local view before projection, leaving world geometry alone.
+        if(i==2)row.w+=dt.x;
+        if(i==10 || i==14)row.w+=v[6].x*dt.x;
         if(i==6 || i==10 || i==14)row*=v[7].y/v[6].x;
+        // Scale both first-person clip axes about the optical centre.
+        if(i==6 || i==7 || i==10 || i==11 || i==14 || i==15)row*=dt.y;
+        // Approximate unzoomed grip centre in normalised clip coordinates.
+        // Add a multiple of clip W so the pivot stays fixed across depth.
+        if(dt.z!=0) {
+            if(i==6 || i==10 || i==14)row+=v[i+3]*(.45*dt.z);
+            if(i==7 || i==11 || i==15)row-=v[i+2]*(.48*dt.z);
+        }
     } else if(localView && dx.w==1) {
         // Collapse clip-space X only in the private first-person draw.
         if(i==6 || i==10 || i==14)row=0;
@@ -1036,6 +1048,22 @@ private:
         if(square || dirty || hide!=wasHidden || model || motion.z.w!=0) {
             auto data=motion;
             motion.z.w=data.z.w=support?6.f:palm?5.f:desktop?4.f:extra?3.f:model?(controllerOrientation?2.f:1.f):0.f;
+            if(square) {
+                data.o.x=0;data.o.y=1.f;data.o.z=0;
+                const float trim=PairCapture::weaponTrim.load();
+                const unsigned slot=PairCapture::weaponSlot;
+                if(trim>0 && slot<2) {
+                    // Keep 50% of world disparity after scaling: s*(1-2*shift/IPD)=0.5.
+                    const float scale=PairCapture::preview ? (arm?PairCapture::armPercent/100.f:.80f) : 1.f;
+                    if(arm) {
+                        ++PairCapture::armCalls[slot];
+                        if(PairCapture::preview)data.o.z=1.f-scale/.80f;
+                    }
+                    data.o.y=scale;
+                    data.o.x=(slot?trim:-trim)*(2.f-1.f/scale);
+                    ++PairCapture::weaponCalls[slot];
+                }
+            }
             data.x.w=square?2.f:hide?1.f:stowed && model && !arm?(extra?3.f:1.f):0.f;
             ctx->UpdateSubresource(params.Get(),0,nullptr,&data,0,0);
             dirty=square;wasHidden=hide;

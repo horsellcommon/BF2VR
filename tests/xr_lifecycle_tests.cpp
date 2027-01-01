@@ -52,7 +52,8 @@ void ready() { events.push_back(XR_SESSION_STATE_READY); events.push_back(XR_SES
 namespace BF2VR {
 void Logging::Log(const std::string& text, int code) { std::cout << text << " (" << code << ")\n"; }
 void ActionsService::ResetInput() { ++resetCalls; }
-void ActionsService::SyncActions() {}
+static int syncCount=0;
+void ActionsService::SyncActions() {++syncCount;}
 void ActionsService::Uninitialize() {}
 bool VrOptions::Draw(ID3D11Device*,ID3D11DeviceContext*,ID3D11RenderTargetView*,UINT,UINT) {return showOptions;}
 #ifdef BF2VR_DIAGNOSTICS
@@ -152,6 +153,35 @@ int main() {
         reset(); require(OpenXRService::Initialize()==0 && OpenXRService::swapchainWidth==32 && OpenXRService::swapchainHeight==32, "recommended eye size");
         D3D11_TEXTURE2D_DESC hudSize{};chains[2].texture->GetDesc(&hudSize);
         require(hudSize.Width==32 && hudSize.Height==32, "separate HUD swapchain stays at recommended size");
+        OpenXRService::Uninitialize();
+        reset();require(OpenXRService::Initialize()==0,"paired setup");ready();
+        {
+            OpenXRService::StereoPair pair{};
+            const int before=frames, inputs=syncCount;
+            require(OpenXRService::PreparePair(pair) && pair.outputs[0]!=pair.outputs[1] &&
+                pair.cameras[0].pose.position.x<pair.cameras[1].pose.position.x &&
+                pair.cameras[0].fov.angleLeft!=pair.cameras[1].fov.angleLeft &&
+                chains[0].waited && chains[1].waited,"two independent writable views");
+            require(!OpenXRService::FinishEye() && !OpenXRService::PrepareDraw() &&
+                !OpenXRService::PreparePair(pair),"no AER interleaving");
+            auto old=pair.ticket;
+            require(OpenXRService::FinishPair(old,15,{15,15}) && frames==before+1 &&
+                syncCount==inputs+1 && layers==1,"one update and submission per pair");
+            std::array<XrFovf,2> framing{};
+            expectedLeft=std::atan(1.05f*std::tan(-.8f));
+            framing.fill({-.8f,.8f,.6f,-.6f});
+            expectedNativeFov=true;
+            require(OpenXRService::PreparePair(pair) && OpenXRService::FinishPair(pair.ticket,16,{16,16},&framing)
+                && layers==1,"pair uses rendered source framing");
+            expectedNativeFov=false;
+            require(OpenXRService::PreparePair(pair) && !OpenXRService::FinishPair(old,15,{15,15}) &&
+                begun && !OpenXRService::FinishPair(pair.ticket,16,{16,15}) &&
+                !begun && layers==0,"stale callback ignored and mixed simulation discarded");
+            require(OpenXRService::PreparePair(pair) && !OpenXRService::FinishPair(pair.ticket,17,{17,0}) &&
+                !begun && layers==0,"incomplete pair discarded");
+            require(OpenXRService::PrepareDraw() && !OpenXRService::FinishEye() &&
+                OpenXRService::PrepareDraw() && OpenXRService::FinishEye(),"resume AER");
+        }
         OpenXRService::Uninitialize();
         reset();require(OpenXRService::Initialize()==0,"options overlay setup");ready();
         showOptions=true;

@@ -10,7 +10,12 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 // GNU General Public License for more details.
 
+#include <ViewTrace.h>
+#include <PairCapture.h>
+#include <LightingCapture.h>
 #include <Windows.h>
+#include <SceneComposite.h>
+#include <RendererHost.h>
 #include <cstdio>
 #include <Logging.h>
 #include <BF2Service.h>
@@ -115,6 +120,21 @@ DWORD WINAPI MainThread(void*) {
     GetModuleFileNameW(pinned, modulePath, 32768);
     const auto folder = std::filesystem::path(modulePath).parent_path();
     ReadHorizontalScale(folder);
+    PairCapture::samePose=GetFileAttributesW((folder/L"SamePose.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    ViewTrace::pairTrial=GetFileAttributesW((folder/L"ViewPairTrial.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    if(ViewTrace::pairTrial && GetFileAttributesW((folder/L"SaveLighting.flag").c_str())!=INVALID_FILE_ATTRIBUTES) {
+        try {
+            LightingCapture::pixels.resize(4*LightingCapture::imagePixels);
+            LightingCapture::enabled=true;
+        } catch(const std::bad_alloc&) { Logging::Log("[Lighting] CPU buffer unavailable"); }
+    }
+    const bool manualPair=ViewTrace::pairTrial && LightingCapture::enabled;
+    if(manualPair)ViewTrace::pairTrial=false;
+    PairCapture::automatic=GetFileAttributesW((folder/L"NativeStereo.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    if(PairCapture::automatic)LightingCapture::enabled=true;
+    ViewTrace::enabled=GetFileAttributesW((folder/L"ViewTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    NativeEye::highRes=GetFileAttributesW((folder/L"SceneComposite.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    NativeEye::enabled=GetFileAttributesW((folder/L"NativeEyeProbe.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     VrOptions::Initialize(folder);
 #ifdef BF2VR_DIAGNOSTICS
     Runtime::desktopAuditOnly=GetFileAttributesW((folder/L"DesktopHudAudit.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
@@ -176,8 +196,15 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     boreTrim=PackBore(35433,-10,0);
     WeaponProbe::requested=true;
 #endif
+    const bool hot=GetFileAttributesW((folder/L"HotReload.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    auto reload=[&] {
+        const auto hr=LiveRenderer().Reload(folder,D3DService::pDevice,D3DService::pContext);
+        Logging::Log(SUCCEEDED(hr)?"[RELOAD] Renderer active":"[RELOAD] Rejected renderer, retaining previous path",static_cast<int>(hr));
+    };
+    bool held=false;
+    if(hot)reload();
     Runtime::enabled=true;
-    Logging::Log("[CORE] Ready. END or StopMod.flag disables the mod. Full restart required to reload.");
+    Logging::Log("[CORE] Ready. END or StopMod.flag disables the mod. Core changes require a restart.");
 #ifdef BF2VR_DIAGNOSTICS
     const auto captureOnlyFlag = std::filesystem::path(modulePath).parent_path() / L"CaptureOnly.flag";
     std::string lastHudSelection;
@@ -195,6 +222,30 @@ float4 PS(V v):SV_Target{float2 p=(v.uv-.5)/.4+.5;if(any(p<0)||any(p>1))return 0
     };
 #endif
     while (!(GetAsyncKeyState(VK_END) & 0x8000)) {
+        LightingCapture::Save(folder);
+        if(PairCapture::preview) {
+            for(unsigned percent:{60u,70u,80u}) {
+                if(DeleteFileW((folder/(L"Arms"+std::to_wstring(percent)+L".flag")).c_str()))
+                    PairCapture::requestedArmPercent=percent;
+            }
+        }
+        if(manualPair && !PairCapture::busy) {
+            const unsigned mode=DeleteFileW((folder/L"CaptureControl.flag").c_str())?1u:
+                                DeleteFileW((folder/L"CaptureFull.flag").c_str())?2u:
+                                DeleteFileW((folder/L"CaptureHalf.flag").c_str())?3u:
+                                DeleteFileW((folder/L"CaptureWeapon.flag").c_str())?4u:
+                                DeleteFileW((folder/L"RunPair.flag").c_str())?5u:
+                                DeleteFileW((folder/L"PreviewPair.flag").c_str())?6u:0u;
+            if(mode) {
+                PairCapture::busy=true;
+                PairCapture::request=mode;
+            }
+        }
+        if(hot) {
+            const bool key=GetForegroundWindow()==D3DService::gameWindow && (GetAsyncKeyState(VK_F10)&0x8000);
+            if((key && !held) || DeleteFileW((folder/L"ReloadRenderer.flag").c_str()))reload();
+            held=key;
+        }
 #ifdef BF2VR_DIAGNOSTICS
         if(Runtime::desktopAuditOnly && GetForegroundWindow()==D3DService::gameWindow) {
             static bool wasF6=false;

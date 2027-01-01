@@ -1,4 +1,8 @@
 #include <Logging.h>
+#include <SceneComposite.h>
+#include <PairCapture.h>
+#include <LightingCapture.h>
+#include <RendererHost.h>
 #include <FrameBlitter.h>
 #include <EyeReadback.h>
 #ifdef BF2VR_DIAGNOSTICS
@@ -70,6 +74,160 @@ int main() {
         ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
         require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
             &device, nullptr, &context)), "software D3D11 device");
+        {
+            using namespace BF2VR::NativeEye;
+            Override setting{};
+            float scale=1.f;
+            auto ratio=TrialScale(2160,2160,2900,3104);
+            require(ratio>1.43f && ratio<1.44f && !TrialScale(3440,1440,2900,3104) &&
+                !TrialScale(1000,1000,2900,3104), "bounded square trial");
+            require(setting.Step(&scale,scale,ratio) && scale==ratio &&
+                setting.Step(&scale,scale,-1) && scale==1.f,"restore resolution");
+            setting.Step(&scale,scale,ratio);
+            scale=1.2f;
+            require(!setting.Step(&scale,scale,-1) && scale==1.2f,"preserve external change");
+            Pair pair{};
+            require(SUCCEEDED(Allocate(device.Get(),96,112,pair)), "allocate separate eye targets");
+            BF2VR::RendererHost host;
+            BF2VR::EyeCopy args{pair[0].texture.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,
+                pair[1].output.Get(),96,112,false,0};
+            auto folder=std::filesystem::current_path();
+            require(host.Copy(args)==S_FALSE,"embedded fallback");
+            for(int pass=0;pass<3;++pass) {
+                require(host.Reload(folder,device.Get(),context.Get())==S_OK,"load renderer shadow");
+                require(FAILED(host.Reload(folder/"nonexistent",device.Get(),context.Get())) &&
+                    host.Copy(args)==S_OK,"failed replacement keeps working renderer");
+            }
+            host.Stop();
+            require(host.Copy(args)==S_FALSE,"renderer stopped");
+            auto left=pair[0].texture.Get();
+            require(left!=pair[1].texture.Get(), "distinct eyes");
+            require(FAILED(Allocate(device.Get(),0,112,pair)) && left==pair[0].texture.Get(), "failed resize preserves pair");
+            Census c{};
+            context->OMSetRenderTargets(1,pair[0].output.GetAddressOf(),nullptr);
+            context->PSSetShaderResources(0,1,pair[1].input.GetAddressOf());
+            for(int i=0;i<140;++i) c.Draw(context.Get(),3);
+            auto& pass=c.passes[0];
+            require(c.used==128 && pass.color.w==96 && pass.color.h==112 &&
+                pass.inputs[0].id==2 && pass.color.id==1, "bounded pass sampling and resource identity");
+            context->ClearState();
+            require(SUCCEEDED(Allocate(device.Get(),64,64,pair)), "square desktop");
+            D3D11_TEXTURE2D_DESC d{};
+            pair[0].texture->GetDesc(&d);
+            d.Width=d.Height=88;
+            d.Format=DXGI_FORMAT_R10G10B10A2_TYPELESS;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> scene;
+            ComPtr<ID3D11ShaderResourceView> view;
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+            srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels=1;
+            require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&scene)) &&
+                SUCCEEDED(device->CreateShaderResourceView(scene.Get(),&srv,&view)), "scene input");
+            context->OMSetRenderTargets(1,pair[0].output.GetAddressOf(),nullptr);
+            context->PSSetShaderResources(0,1,view.GetAddressOf());
+            context->PSSetShaderResources(1,1,pair[1].input.GetAddressOf());
+            D3D11_VIEWPORT vp{0,0,64,64,0,1};
+            context->RSSetViewports(1,&vp);
+            Composite trialOutput{};
+            bool redirected=false;
+            trialOutput.Replay(context.Get(),7,1,[&]{
+                ComPtr<ID3D11RenderTargetView> bound;
+                context->OMGetRenderTargets(1,&bound,nullptr);
+                redirected=bound.Get()==trialOutput.target.output.Get();
+            });
+            ComPtr<ID3D11RenderTargetView> restored;
+            context->OMGetRenderTargets(1,&restored,nullptr);
+            UINT n=1;
+            context->RSGetViewports(&n,&vp);
+            require(redirected && trialOutput.side==88 && trialOutput.Matches(7,1) &&
+                !trialOutput.Matches(8,1) && !trialOutput.Matches(7,0) &&
+                restored.Get()==pair[0].output.Get() && vp.Width==64,"fresh eye and desktop restoration");
+            using namespace BF2VR::PairCapture;
+            require(Classify(DXGI_FORMAT_R10G10B10A2_TYPELESS,DXGI_FORMAT_R11G11B10_FLOAT,true,3)==Stage::Lighting &&
+                Classify(DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R10G10B10A2_UNORM,false,6)==Stage::ToneMap &&
+                Classify(DXGI_FORMAT_R11G11B10_FLOAT,DXGI_FORMAT_R11G11B10_FLOAT,false,6)==Stage::Ignore,
+                "distinguish scene passes from bloom pyramid");
+            BF2VR::PairCapture::Trace probe{};
+            BF2VR::PairCapture::trigger=123;
+            probe.Draw(context.Get());
+            require(!probe.used,"skip wrong scene size");
+            d.Width=d.Height=2160;
+            d.BindFlags|=D3D11_BIND_RENDER_TARGET;
+            ComPtr<ID3D11Texture2D> large;
+            ComPtr<ID3D11ShaderResourceView> input;
+            ComPtr<ID3D11RenderTargetView> clear;
+            D3D11_RENDER_TARGET_VIEW_DESC rt{};
+            rt.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+            rt.Format=srv.Format;
+            require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&large)) &&
+                SUCCEEDED(device->CreateShaderResourceView(large.Get(),&srv,&input)) &&
+                SUCCEEDED(device->CreateRenderTargetView(large.Get(),&rt,&clear)),"paired scene fixture");
+            for(int j=0;j<2;++j) {
+                float rgba[4]={float(j),0,0,1};
+                context->ClearRenderTargetView(clear.Get(),rgba);
+                context->PSSetShaderResources(0,1,input.GetAddressOf());
+                probe.Draw(context.Get());
+            }
+            require(probe.used==2 && probe.samples[0].resource==probe.samples[1].resource,"reused texture");
+            for(int j=0;j<2;++j) {
+                auto* staging=probe.samples[j].staging.Get();
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                require(SUCCEEDED(context->Map(staging,0,D3D11_MAP_READ,0,&mapped)),"read pair sample");
+                for(unsigned y=0;y<16;++y)for(unsigned x=0;x<16;++x)
+                    require((reinterpret_cast<unsigned*>(static_cast<unsigned char*>(mapped.pData)+mapped.RowPitch*y)[x]&1023u)==unsigned(j)*1023u,"preserved earlier draw");
+                context->Unmap(staging,0);
+            }
+            for(int n=0;n<10;++n)probe.Present(context.Get());
+            require(!probe.frame && !probe.used,"bounded trace releases resources");
+            namespace LC=BF2VR::LightingCapture;
+            LC::Pair capture;
+            LC::pixels.resize(4*LC::imagePixels);
+            LC::enabled=true;
+            d.Format=DXGI_FORMAT_R11G11B10_FLOAT;
+            d.MipLevels=3;
+            ComPtr<ID3D11Texture2D> hdr;
+            ComPtr<ID3D11RenderTargetView> hdrView;
+            require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&hdr)) &&
+                SUCCEEDED(device->CreateRenderTargetView(hdr.Get(),nullptr,&hdrView)),"HDR output");
+            context->OMSetRenderTargets(1,hdrView.GetAddressOf(),nullptr);
+            capture.AfterDraw(context.Get(),123,0);
+            capture.Present(context.Get(),0);
+            require(!capture.sealed && !capture.count,"reject isolated output");
+            for(int j=0;j<2;++j) {
+                float rgba[4]={float(j),0,0,1};
+                if(j==1) {
+                    capture.Boundary(context.Get(),false,123,1,hdrView.Get(),true);
+                    require(capture.switches==1,"first target transition");
+                    const float intermediate[4]={.5f,0,0,1};
+                    context->ClearRenderTargetView(hdrView.Get(),intermediate);
+                    capture.Boundary(context.Get(),false,123,1,pair[0].output.Get());
+                    require(capture.switches==1,"ignore unrelated clear");
+                    capture.Boundary(context.Get(),false,123,1,hdrView.Get(),true);
+                    const float black[4]={};
+                    context->ClearRenderTargetView(hdrView.Get(),black);
+                    capture.Boundary(context.Get(),false,123,1);
+                }
+                context->ClearRenderTargetView(hdrView.Get(),rgba);
+                capture.AfterDraw(context.Get(),123,1);
+            }
+            context->OMSetRenderTargets(0,nullptr,nullptr);
+            ComPtr<ID3D11ShaderResourceView> toneInput;
+            require(SUCCEEDED(device->CreateShaderResourceView(hdr.Get(),nullptr,&toneInput)),"tone input");
+            context->PSSetShaderResources(0,1,toneInput.GetAddressOf());
+            capture.Boundary(context.Get(),true,123,1);
+            capture.Present(context.Get(),1);
+            context->Flush();
+            for(int i=0;i<45 && !LC::ready;++i) {
+                Sleep(5);
+                capture.Present(context.Get(),2+i);
+            }
+            require(LC::ready && LC::pixels[2160*2160-1]==0 && LC::pixels[2160*2160]==960 &&
+                LC::lateSaved && LC::pixels[2*LC::imagePixels]==896 && LC::pixels.back()==960,"same-target HDR draws preserved independently");
+            LC::ready=false;
+            context->ClearState();
+        }
 #ifdef BF2VR_DIAGNOSTICS
         {
             namespace FT=BF2VR::FlashTrace;

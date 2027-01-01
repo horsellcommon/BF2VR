@@ -1,4 +1,9 @@
+#include <ViewTrace.h>
+#include <PairCapture.h>
+#include <LightingCapture.h>
 #include <thread>
+#include <SceneComposite.h>
+#include <RendererHost.h>
 #include <chrono>
 #include <QuestGamepad.h>
 #include <WeaponInput.h>
@@ -54,6 +59,24 @@
 #include <UiAnchorTransform.h>
 namespace BF2VR {
 namespace {
+SafetyHookInline clearTrialHook,bindTrialHook;
+void STDMETHODCALLTYPE BindTrial(ID3D11DeviceContext* ctx,UINT n,ID3D11RenderTargetView* const* next,ID3D11DepthStencilView* depth) {
+    if(ctx==D3DService::pContext && Runtime::enabled && LightingCapture::enabled &&
+       LightingCapture::pair.count==1 && !LightingCapture::pair.sealed) {
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> current;
+        ctx->OMGetRenderTargets(1,&current,nullptr);
+        if(current && (!n || !next || current.Get()!=next[0]))
+            LightingCapture::pair.Boundary(ctx,false,PairCapture::trace.frame,PairCapture::trace.age,current.Get(),true);
+    }
+    bindTrialHook.unsafe_call<void>(ctx,n,next,depth);
+}
+void STDMETHODCALLTYPE ClearTrial(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,const FLOAT color[4]) {
+    if(ctx==D3DService::pContext && Runtime::enabled && LightingCapture::enabled && target &&
+        LightingCapture::pair.count==1 && !LightingCapture::pair.sealed) {
+        LightingCapture::pair.Boundary(ctx,false,PairCapture::trace.frame,PairCapture::trace.age,target);
+    }
+    clearTrialHook.unsafe_call<void>(ctx,target,color);
+}
 SafetyHookInline deferredDrawHook,deferredIndexedHook,deferredIndexedInstancedHook,deferredInstancedHook,deferredResourcesHook;
 void RecordDraw(ID3D11DeviceContext*,unsigned,unsigned,unsigned);
 void TrackHudResources(ID3D11DeviceContext*,UINT,UINT,ID3D11ShaderResourceView* const*);
@@ -603,6 +626,26 @@ template<unsigned Slot> void TraceIndirect(ID3D11DeviceContext* ctx,ID3D11Buffer
 #endif
 template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned kind,unsigned count,unsigned instances,unsigned start,int base,[[maybe_unused]] unsigned first,Draw&& original) {
     if(!Runtime::enabled || insideNativeDraw) {original();return;}
+    bool lighting=false;
+    if((count==3 || count==6) && context==D3DService::pContext &&
+       (PairCapture::trace.frame || PairCapture::trigger.load())) {
+        auto& trace=PairCapture::trace;
+        const auto before=trace.used;
+        trace.Draw(context,count);
+        if(trace.used>before) {
+            const auto stage=trace.samples[before].stage;
+            lighting=stage==PairCapture::Stage::Lighting;
+            if(lighting && PairCapture::weaponTrim.load()>0)++PairCapture::weaponSlot;
+            if(lighting || stage==PairCapture::Stage::ToneMap)
+                LightingCapture::pair.Boundary(context,!lighting,trace.frame,trace.age);
+        }
+    }
+    if(context==D3DService::pContext && NativeEye::enabled && (NativeEye::frames==120 || NativeEye::frames==180 || NativeEye::frames==240))
+        NativeEye::sample.Draw(context,count);
+    struct CaptureAfter {
+        ID3D11DeviceContext* ctx;
+        ~CaptureAfter(){if(ctx)LightingCapture::pair.AfterDraw(ctx,PairCapture::trace.frame,PairCapture::trace.age);}
+    } captureAfter{lighting?context:nullptr};
     struct Guard {Guard(){insideNativeDraw=true;}~Guard(){insideNativeDraw=false;}} guard;
 #ifdef BF2VR_DIAGNOSTICS
     if(rotation.active.load(std::memory_order_relaxed))
@@ -669,7 +712,7 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     // local camera so third-person and other soldiers keep their normal meshes.
     const bool tracked=WeaponProbe::tracking;
     const bool nativeSquare=!tracked && !Runtime::desktopAuditOnly && squareBackbuffer &&
-                            WeaponProbe::requested && Runtime::enabled;
+                            (WeaponProbe::requested || PairCapture::weaponTrim.load()>0) && Runtime::enabled;
     if(context==D3DService::pContext && (kind==1 || kind==2) && instances==1 && !base && !first) {
 #ifdef BF2VR_DIAGNOSTICS
         if(Runtime::desktopAuditOnly && count==17346 && start==11736 && OpenGlove::mode &&
@@ -833,7 +876,13 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
        weaponProbe.TryExtra(original,preview))return;
 
     RecordDraw(context,kind,count,instances);
-    ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,original);});
+    ExecuteAnchoredUiDraw(context,kind,start,base,[&]{ExecuteHudDraw(context,[&]{
+        original();
+
+        if(context==D3DService::pContext && count==3 && instances==1 &&
+           NativeEye::highRes && NativeEye::request.load()>0)
+            NativeEye::composite.Replay(context,uiPlacementFrame,OpenXRService::RenderEye(),original);
+    });});
 }
 void DeferredDraw(ID3D11DeviceContext* ctx,UINT count,UINT start) {
     DispatchUiDraw(ctx,0,count,1,start,0,0,[&]{deferredDrawHook.unsafe_call<void>(ctx,count,start);});
@@ -1288,6 +1337,60 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
 #ifdef BF2VR_DIAGNOSTICS
             MarkerGeometryAudit::Present(pDevice,pContext);
 #endif
+            static OpenXRService::StereoPair trial{};
+            static unsigned remaining=0,completed=0,lastSerial=0,shown=0;
+            static ULONGLONG startPreview=0,visibleStart=0;
+            static std::chrono::steady_clock::time_point firstSubmit,lastSubmit;
+            static double longestMs=0;
+            static unsigned over25=0,over40=0;
+            if(!PairCapture::pairedRun)LightingCapture::pair.Present(pContext,PairCapture::trace.age);
+            if(PairCapture::weaponTrim.exchange(0)>0) {
+                if(!PairCapture::preview)Logging::Log(std::format("[WeaponPair] passes={} draws={},{}",PairCapture::weaponSlot,PairCapture::weaponCalls[0],PairCapture::weaponCalls[1]));
+                if(PairCapture::preview && (shown==1 || PairCapture::armPercent!=PairCapture::requestedArmPercent.load())) {
+                    Logging::Log(std::format("[PairXR] arm draws={},{} scale={} next={}",PairCapture::armCalls[0],PairCapture::armCalls[1],PairCapture::armPercent,PairCapture::requestedArmPercent.load()));
+                }
+                PairCapture::armPercent=PairCapture::requestedArmPercent.load();
+                PairCapture::armCalls[0]=PairCapture::armCalls[1]=0;
+                PairCapture::weaponSlot=PairCapture::weaponCalls[0]=PairCapture::weaponCalls[1]=0;
+            }
+            if(!PairCapture::pairedRun)PairCapture::trace.Present(pContext);
+            static unsigned watchdog=0,readyFrames=0;
+            // Let the square resize and the first camera calibration finish before switching.
+            if(PairCapture::automatic && !Runtime::desktopAuditOnly && !PairCapture::busy) {
+                if(squareBackbuffer && OpenXRService::renderReady && OpenXRService::poseValid &&
+                   OpenXRService::xrRunning && !OpenXRService::xrExiting) {
+                    if(++readyFrames>=210 && !PairCapture::busy.exchange(true)) {
+                        PairCapture::automatic=false;
+                        PairCapture::request=6;
+                        Logging::Log("[PairXR] Starting continuous stereo");
+                    }
+                } else readyFrames=0;
+            }
+            if(!PairCapture::trace.frame && !PairCapture::trigger && !LightingCapture::ready) {
+                if(auto mode=PairCapture::request.exchange(0)) {
+                    LightingCapture::pair={};
+                    LightingCapture::enabled=true;
+                    if(mode==5 || mode==6) {
+                        watchdog=0;
+                        PairCapture::preview=mode==6;
+                        remaining=mode==6?1u:24u;
+                        completed=lastSerial=shown=0;
+                        startPreview=GetTickCount64();
+                        visibleStart=0;longestMs=0;over25=over40=0;
+                        PairCapture::pairedRun=true;
+                        PairCapture::verified=0;
+                    } else {
+                        watchdog=240;
+                        PairCapture::restart=mode;
+                    }
+                } else if(watchdog && --watchdog==0 && PairCapture::busy) {
+                    LightingCapture::enabled=false;
+                    PairCapture::restart=0;
+                    PairCapture::busy=false;
+                    Logging::Log("[ViewPair] Trial timed out");
+                }
+            }
+            ViewTrace::Present(OpenXRService::RenderEye(),OpenXRService::poseRevision);
             ++uiPlacementFrame;
             for(auto& [ctx,transform]:uiAnchors)if(transform)transform->NextFrame();
             FinishDrawAudit();
@@ -1308,7 +1411,8 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
             ApplyQuestLook(gameWindow);
             OpenXRService::HandleStates();
             if (!OpenXRService::xrExiting) {
-                if (auto* eye = OpenXRService::EyeTarget()) {
+                const bool discardTrial=PairCapture::SkipPresent() || PairCapture::pairedRun;
+                if (auto* eye = discardTrial ? nullptr : OpenXRService::EyeTarget()) {
 #ifdef BF2VR_DIAGNOSTICS
                     if (Runtime::cameraEnabled && Runtime::projectionEnabled) {
                         static uint64_t samples=0, eyeMismatch=0, revisionMismatch=0;
@@ -1368,9 +1472,49 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
 #ifdef BF2VR_DIAGNOSTICS
                         guardEligible=guardEligible && !OpenXRService::sourcePair && !Runtime::swapCapturedEyes;
 #endif
-                        hr = frameBlitter->Copy(backbuffer.Get(), desc.BufferDesc.Format, eye,
-                            OpenXRService::swapchainWidth, OpenXRService::swapchainHeight,1.f,nullptr,OpenXRService::focusPair,
-                            guardEligible ? OpenXRService::RenderEye() : -1);
+                        NativeEye::Present(pDevice,backbuffer.Get(),OpenXRService::swapchainWidth,
+                            OpenXRService::swapchainHeight,OpenXRService::RenderEye(),
+                            [](const std::string& line){Logging::Log(line);});
+                        auto& high=NativeEye::composite;
+                        const int index=OpenXRService::RenderEye();
+                        bool useHigh=NativeEye::highRes && high.Matches(uiPlacementFrame-1,index);
+                        if(NativeEye::highRes) {
+                            static unsigned warmup=0,misses=0,hits=0;
+                            if(++warmup==120) {
+                                D3D11_TEXTURE2D_DESC d{};
+                                backbuffer->GetDesc(&d);
+                                NativeEye::request=NativeEye::TrialScale(d.Width,d.Height,
+                                    OpenXRService::swapchainWidth,OpenXRService::swapchainHeight);
+                                Logging::Log(std::format("[Scene] requested scale {}",NativeEye::request.load()));
+                            }
+                            // Hold scene resolution and GPU workload fixed. Only change
+                            // the submitted source at the start of an eye pair.
+                            static bool compareDesktop=false;
+                            if(index==0) {
+                                const bool held=GetForegroundWindow()==gameWindow &&
+                                    (GetAsyncKeyState(VK_F8)&0x8000)!=0;
+                                if(held!=compareDesktop) {
+                                    compareDesktop=held;
+                                    Logging::Log(held?"[Scene] F8 desktop composition":"[Scene] F8 high resolution requested");
+                                }
+                            }
+                            if(useHigh) {
+                                misses=0;
+                                useHigh=!compareDesktop;
+                                if(++hits<=2 || hits%600==0)
+                                    Logging::Log(std::format("[Scene] composed {}x{} eye={} hits={}",high.side,high.side,index,hits));
+                            } else if(warmup>120 && ++misses>=120) {
+                                NativeEye::request=-1.f;
+                                NativeEye::highRes=false;
+                                Logging::Log("[Scene] No matching composition for 120 frames, restoring scale");
+                            }
+                        }
+                        EyeCopy args{useHigh?high.target.texture.Get():backbuffer.Get(),
+                            useHigh?high.format:desc.BufferDesc.Format,eye,UINT(OpenXRService::swapchainWidth),
+                            UINT(OpenXRService::swapchainHeight),bool(OpenXRService::focusPair),guardEligible?index:-1};
+                        hr=LiveRenderer().Copy(args);
+                        if(hr!=S_OK) hr=frameBlitter->Copy(args.source,args.format,args.output,args.width,args.height,
+                            1.f,nullptr,args.focus,args.eye);
                     }
                     if (FAILED(hr)) {
                         Logging::Log("[D3D11] Completed-frame capture failed", static_cast<int>(hr));
@@ -1413,9 +1557,74 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                     }
                 }
                 if (!OpenXRService::xrExiting) {
-                    OpenXRService::FinishEye();
+                    if(PairCapture::pairedRun) {
+                        auto& capture=LightingCapture::pair;
+                        if(trial.ticket) {
+                            const unsigned serial=PairCapture::verified.exchange(0);
+                            bool valid=serial && serial==capture.serial && serial==PairCapture::trace.frame &&
+                                (!lastSerial || serial==lastSerial+1) && capture.count==2 && capture.boundaries==12 &&
+                                PairCapture::verifiedPose==OpenXRService::poseRevision;
+                            capture.sealed=true;
+                            for(int i=0;i<2 && valid;++i) {
+                                auto* image=capture.copies[2+i].Get();
+                                valid=image && frameBlitter->Copy(image,DXGI_FORMAT_R11G11B10_FLOAT,trial.outputs[i],
+                                    OpenXRService::swapchainWidth,OpenXRService::swapchainHeight,1.f,nullptr,false,-2)==S_OK;
+                            }
+                            // Validate both GPU writes before enabling any visible layer.
+                            const bool stop=PairCapture::preview && ((GetAsyncKeyState(VK_F12)&0x8000) ||
+                                (!visibleStart && GetTickCount64()-startPreview>=12000));
+                            std::array<XrFovf,2> fovs{};
+                            for(unsigned i=0;i<2;++i) {
+                                const auto& f=PairCapture::framing[i];
+                                fovs[i]={f[0],f[1],f[2],f[3]};
+                            }
+                            const bool show=valid && !stop && PairCapture::preview && completed>=PairCapture::warmup;
+                            const bool released=show ? OpenXRService::FinishPair(trial.ticket,serial,
+                                {capture.serial,PairCapture::trace.frame},&fovs) : OpenXRService::DiscardPair(trial.ticket);
+                            if(show && released) {
+                                const auto now=std::chrono::steady_clock::now();
+                                if(!shown) {
+                                    firstSubmit=now;
+                                    visibleStart=GetTickCount64();
+                                } else {
+                                    const double gap=std::chrono::duration<double,std::milli>(now-lastSubmit).count();
+                                    if(gap>longestMs)longestMs=gap;
+                                    if(gap>25)++over25;
+                                    if(gap>40)++over40;
+                                }
+                                lastSubmit=now;
+                                ++shown;
+                            }
+                            if(!valid || !released || stop)Logging::Log(std::format("[PairXR] stop={} valid={} released={} serial={} mask={}",stop,valid,released,serial,capture.boundaries));
+                            if(completed==0 || shown==1)Logging::Log(std::format("[PairXR] source L={} R={} U={} D={} shown={}",
+                                fovs[0].angleLeft,fovs[0].angleRight,fovs[0].angleUp,fovs[0].angleDown,shown));
+                            if(!PairCapture::preview)Logging::Log(std::format("[PairXR] serial={} pose={} passes={} mask={} wroteBoth={} released={}",
+                                serial,OpenXRService::poseRevision,capture.count,capture.boundaries,valid,released));
+                            trial={};
+                            if(valid && released && !stop){++completed;if(!PairCapture::preview)--remaining;lastSerial=serial;}else remaining=0;
+                            auto left=capture.copies[2],right=capture.copies[3];
+                            capture={};capture.copies[2]=left;capture.copies[3]=right;
+                            PairCapture::trace={};PairCapture::trigger=0;
+                        } else OpenXRService::DiscardTrialFrame();
+                        if(remaining && OpenXRService::PreparePair(trial)) {
+                            if(!completed)PairCapture::restart=5;
+                        } else {
+                            Logging::Log(std::format("[PairXR] completed={} shown={} elapsedMs={}; resuming alternate eyes",completed,shown,GetTickCount64()-startPreview));
+                            if(shown>1) {
+                                const double seconds=std::chrono::duration<double>(lastSubmit-firstSubmit).count();
+                                Logging::Log(std::format("[PairXR] visibleSeconds={:.2f} pairsPerSecond={:.2f} longestGapMs={:.2f} over25ms={} over40ms={}",
+                                    seconds,(shown-1)/seconds,longestMs,over25,over40));
+                            }
+                            PairCapture::restart=0;
+                            PairCapture::preview=false;
+                            PairCapture::pairedRun=false;
+                            LightingCapture::enabled=false;capture={};
+                            PairCapture::busy=false;
+                        }
+                    } else if(discardTrial)OpenXRService::DiscardTrialFrame();
+                    else OpenXRService::FinishEye();
 
-                    UpdateWeaponMotion(OpenXRService::PrepareDraw());
+                    if(!PairCapture::pairedRun)UpdateWeaponMotion(OpenXRService::PrepareDraw());
 
 
 
@@ -1513,6 +1722,10 @@ int D3DService::Initialize() {
     if (!InstallGraphicsHook(presentHook, presentAddress, reinterpret_cast<void*>(PresentDetour), "DXGI Present")) return -1;
     // Method slots verified against installed D3D11 SDK interface definition.
     auto** methods=*reinterpret_cast<void***>(pContext);
+    if(LightingCapture::enabled)
+        InstallGraphicsHook(bindTrialHook,methods[33],reinterpret_cast<void*>(BindTrial),"HDR target transition");
+    if(LightingCapture::enabled)
+        InstallGraphicsHook(clearTrialHook,methods[50],reinterpret_cast<void*>(ClearTrial),"HDR pre-clear capture");
     if(InstallGraphicsHook(drawHook,methods[13],reinterpret_cast<void*>(DrawDetour),"Draw audit"))auditMethods|=1;
     if(InstallGraphicsHook(indexedHook,methods[12],reinterpret_cast<void*>(IndexedDetour),"DrawIndexed audit"))auditMethods|=2;
     if(InstallGraphicsHook(indexedInstancedHook,methods[20],reinterpret_cast<void*>(IndexedInstancedDetour),"DrawIndexedInstanced audit"))auditMethods|=4;
@@ -1560,6 +1773,10 @@ int D3DService::Uninitialize() {
     selectedHudView.Reset();selectedHudResource.Reset();selectableSurfaces.clear();hudTransform.reset();
     auditActive=false;auditPending=false;startupSelection=false;autoHudDiscovery=false;
     auditSurfaces.clear();
+    LightingCapture::pair={};
+    PairCapture::trace={};
+    NativeEye::composite={};
+    LiveRenderer().Stop();
     frameBlitter.reset();
     // Detours stay resident and pass through; removing live trampolines is unsafe.
     return 0;

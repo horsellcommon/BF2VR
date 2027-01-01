@@ -1,3 +1,4 @@
+#include <ViewPairTrial.h>
 #include <WeaponInput.h>
 #include <QuestPointer.h>
 #include <QuestGamepad.h>
@@ -14,6 +15,25 @@
 void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 int main() {
     try {
+        {
+            BF2VR::ViewRecord source{};
+            BF2VR::ViewPairTrial trial{};
+            require(!trial.prepare(&source),"reject unconfigured viewport");
+            uint16_t side=2160;
+            std::memcpy(source.bytes+0xf1c,&side,2);
+            std::memcpy(source.bytes+0xf1e,&side,2);
+            require(trial.prepare(&source),"square single-view input");
+            trial.views[1].bytes[0]=1;
+            require(!source.bytes[0] && !trial.views[0].bytes[0],"independent input storage");
+            for(auto i:{0x9e0,0xf00,0xf10,0xf18,0xf20}) {
+                source.bytes[i]=1;
+                require(!trial.prepare(&source),"reject nonstandard input");
+                source.bytes[i]=0;
+            }
+            require(trial.distinct(0x1000,0x1450,0x1450,0x1000,0x1228) &&
+                !trial.distinct(0x1000,0x1450,0x1450,0x1000,0x1000) &&
+                !trial.distinct(0x1000,0x1450,0x1228,0x1000,0x1228),"two valid output slots");
+        }
         {
             BF2VR::VentTap tap;
             auto sample=[&](int ms,float y,float x=0,float squeeze=1,bool enabled=true,float right=0){

@@ -18,7 +18,7 @@ class FrameBlitter {
     Ptr<ID3D11DeviceContext1> context;
     Ptr<ID3DDeviceContextState> state;
     Ptr<ID3D11VertexShader> vertex;
-    Ptr<ID3D11PixelShader> pixel,identityPixel;
+    Ptr<ID3D11PixelShader> pixel,identityPixel,hdrPixel;
     Ptr<ID3D11BlendState> overlayBlend;
     Ptr<ID3D11SamplerState> sampler;
     Ptr<ID3D11Texture2D> copy;
@@ -74,6 +74,10 @@ float4 ShotPS(Vertex v) : SV_Target {
     if(dims.w==3)c.g=c.r*.85;
     return float4(c+ignition*dims.z,0);
 }
+float4 HdrPS(Vertex v) : SV_Target {
+    float3 c=max(image.Sample(linearClamp,v.uv).rgb,0);
+    return float4(c/(1+c),1);
+}
 float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 )";
         Ptr<ID3DBlob> code, error;
@@ -85,6 +89,9 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
         if (FAILED(hr)) return hr;
         hr = device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel); if (FAILED(hr)) return hr;
         identityPixel=pixel;
+        code.Reset();error.Reset();
+        if(SUCCEEDED(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"HdrPS","ps_5_0",0,0,&code,&error)))
+            device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&hdrPixel);
 #ifdef BF2VR_DIAGNOSTICS
         code.Reset();error.Reset();
         hr=D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"ShotPS","ps_5_0",0,0,&code,&error);
@@ -128,6 +135,8 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
     }
     HRESULT Copy(ID3D11Texture2D* backbuffer, DXGI_FORMAT typedFormat, ID3D11RenderTargetView* output, UINT outputWidth, UINT outputHeight,float clearAlpha=1.f,ID3D11ShaderResourceView* overlay=nullptr,[[maybe_unused]] bool centreHalf=false,int stereoEye=-1,const float* shot=nullptr,float flash=1.f,int color=0) {
         if (!context || !output) return E_INVALIDARG;
+        const bool pairHdr=typedFormat==DXGI_FORMAT_R11G11B10_FLOAT && stereoEye==-2;
+        if(pairHdr && !hdrPixel)return E_FAIL;
         if(overlay && !overlayBlend) {
             D3D11_BLEND_DESC blend{};
             auto& target=blend.RenderTarget[0];
@@ -171,13 +180,13 @@ float4 PS(Vertex v) : SV_Target { return image.Sample(linearClamp, v.uv); }
 #endif
         context->RSSetViewports(1, &viewport);
         context->IASetInputLayout(nullptr); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(vertex.Get(), nullptr, 0); context->PSSetShader(pixel.Get(), nullptr, 0);
+        context->VSSetShader(vertex.Get(), nullptr, 0); context->PSSetShader(pairHdr?hdrPixel.Get():pixel.Get(), nullptr, 0);
         context->GSSetShader(nullptr, nullptr, 0); context->HSSetShader(nullptr, nullptr, 0); context->DSSetShader(nullptr, nullptr, 0);
         ID3D11ShaderResourceView* srv = source.Get(); context->PSSetShaderResources(0, 1, &srv);
         ID3D11Buffer* constants=pixelConstants.Get();context->PSSetConstantBuffers(0,1,&constants);
         ID3D11SamplerState* sample = sampler.Get(); context->PSSetSamplers(0, 1, &sample);
         const bool guarded=guard.Begin(device.Get(),context.Get(),srv,output,outputWidth,outputHeight,
-            !overlay && !centreHalf && pixel.Get()==identityPixel.Get() ? stereoEye : -1);
+            !overlay && !centreHalf && pixel.Get()==identityPixel.Get() ? (pairHdr?-1:stereoEye) : -1);
         context->Draw(3, 0);
         if(overlay) {
             context->PSSetShader(identityPixel.Get(),nullptr,0);

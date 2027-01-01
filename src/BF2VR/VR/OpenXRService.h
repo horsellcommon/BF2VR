@@ -30,10 +30,33 @@ class OpenXRService {
     static inline bool aaOffPair=Runtime::defaultEffect(Runtime::aaRow)!=0;
     static inline bool focusPair=false;
     static inline bool sourcePair=false;
+    // Caller holds Runtime::mutex. Both poses belong to the current xrLocateViews call.
+    static bool SnapshotEyes(std::array<XrView,2>& pair) {
+        if(!xrRunning || !poseValid || !cycle.begun || !cycle.acquired || xrExiting)return false;
+        pair=views;
+        return true;
+    }
     static int RenderEye() { return cycle.eye; }
     static inline uint64_t poseRevision = 0;
     static bool PrepareDraw();
     static bool FinishEye();
+    static void DiscardTrialFrame() {
+        if(cycle.begun && !activeTicket)EndFrame(false);
+    }
+    // Borrowed targets are valid only until FinishPair or session stop.
+    struct StereoPair {
+        uint64_t ticket{};
+        XrTime displayTime{};
+        std::array<XrView,2> cameras{};
+        std::array<ID3D11RenderTargetView*,2> outputs{};
+    };
+    static bool PreparePair(StereoPair& pair);
+    static bool DiscardPair(uint64_t ticket) {
+        return ticket && ticket==activeTicket && EndFrame(false);
+    }
+    static bool FinishPair(uint64_t ticket,uint64_t simulationFrame,
+                           std::array<uint64_t,2> completedFrames,const std::array<XrFovf,2>* sourceFov=nullptr);
+
     static int Uninitialize();
     static ID3D11RenderTargetView* EyeTarget();
     static ID3D11RenderTargetView* UITarget();
@@ -60,6 +83,7 @@ class OpenXRService {
     static bool EndFrame(bool submit);
     static inline bool repeatPair=false;
     static inline FrameCycle cycle;
+    static inline uint64_t activeTicket=0, nextTicket=0;
     static inline std::array<XrFovf,2> nativeFovs{};
     static inline std::array<bool,2> nativeFovValid{};
     static inline bool shouldRender = false;
