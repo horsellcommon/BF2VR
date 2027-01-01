@@ -907,6 +907,13 @@ int main() {
                 Matrix4 eye{{1,0,0,0},{0,1,0,0},{0,0,1,0},{baseline,1.7f,0,1}};
                 Matrix4 grip{{0,1,0,0},{-1,0,0,0},{0,0,1,0},{-.2f,1.6f,-.5f,1}};
                 auto m=probe.LeftMotion(eye,grip,1.075f);
+                auto other=eye;other.o.x=-baseline;
+                auto change=probe.OtherEye(eye,other,1.075f);
+                auto paired=BF2VR::ComposeRigid(change,m);
+                auto direct=probe.LeftMotion(other,grip,1.075f);
+                require(std::abs(paired.o.x-direct.o.x)<1e-5f &&
+                        std::abs(paired.o.z-direct.o.z)<1e-5f &&
+                        std::abs(paired.x.y-direct.x.y)<1e-5f,"paired palm matches independent eye pose");
                 require(std::abs(m.o.x-(-.2f-baseline)*1.075f)<1e-5f &&
                         std::abs(m.o.y+.1075f)<1e-5f && std::abs(m.o.z+.5375f)<1e-5f,
                         "left palm rotation preserves stereo offset");
@@ -933,6 +940,40 @@ int main() {
             require(probe.GroupHands(trim,components,&coords,&moved)==6 && moved==1,"trim grouped by proximity");
             std::vector<unsigned short> joined{0,1,2,2,3,4};
             require(!probe.GroupHands(joined,components) && components==1,"preserve connected mesh");
+            {
+                std::vector<Vec4> bind{{.52f,1.07f,.27f,1},{-.52f,1.07f,.27f,1},{.38f,1.14f,.18f,1}};
+                std::vector<unsigned short> parts(303,1);
+                parts.insert(parts.end(),300,0);parts.insert(parts.end(),300,2);
+                require(probe.SplitPalms(parts,bind)==300 && parts.size()==603 &&
+                    parts.front()==0 && parts.back()==1,"separate both palms and discard forearm");
+                require(!probe.SplitPalms(parts,{}),"reject missing bind positions");
+            }
+            {
+                std::vector<unsigned char> bytes(3*44);
+                bytes[14]=37;bytes[58]=83;bytes[102]=34;
+                bytes[19]=bytes[63]=bytes[107]=255;
+                std::vector<unsigned short> ids{1,1,1,2,2,2,0,0,0};
+                require(probe.SplitWristSection(ids,bytes,0,44)==3 && ids.size()==6 &&
+                    ids.front()==0 && ids.back()==1,"keep both Clone wrist plates without sleeve");
+                bytes[14]=33;bytes[58]=56;bytes[102]=43;
+                ids={1,1,1,0,2,0,0,0,0};
+                require(probe.SplitDroid(ids,bytes,0)==3 && ids.size()==6 && ids[0]==0 && ids[3]==1,
+                    "droid fingers retained and forearm seam removed");
+                require(BF2VR::OpenGlove::Curl(0,true)[1]._11==1 &&
+                    BF2VR::OpenGlove::Curl(1,true)[1]._11<0,"mechanical finger closure");
+                bytes.resize(128);float x=.49f;memcpy(bytes.data(),&x,4);
+                x=-x;memcpy(bytes.data()+64,&x,4);
+                require(probe.SplitWristSection(ids,bytes,0,64)==3,"Rebel float glove positions");
+                std::vector<unsigned char> sleeves(400*64);
+                for(int j=0;j<400;++j){
+                    float pos[3]={(j%2?-1.f:1.f)*(j<200?.45f:.25f),j<200?1.1f:1.4f,.1f};
+                    memcpy(sleeves.data()+j*64,pos,12);
+                }
+                require(probe.SleeveBounds(sleeves,64),"recognize paired sleeves");
+                sleeves[0]=sleeves[1]=sleeves[2]=sleeves[3]=0;
+                require(!probe.SleeveBounds(sleeves,64),"exclude torso");
+                require(!probe.SplitWristSection(ids,bytes,1,64),"reject truncated glove stream");
+            }
             require(probe.IsolateArm(17346,11736,1) && !probe.IsolateArm(11736,0,1) &&
                     probe.IsolateArm(11736,0,2) && !probe.IsolateArm(17346,11736,2),"separate Imperial arm sections");
             probe.NextFrame();
@@ -969,7 +1010,7 @@ int main() {
                     float out[80][4];memcpy(out,data.data(),sizeof(out));
                     require(std::abs(out[2][3]+.4f)<.001f && std::abs(out[3][3]+.1f)<.001f &&
                         std::abs(out[4][3]-.2f)<.001f,"animated palm rotates about grip");
-                },wrist,.77f);
+                },wrist,.77f,8673);
                 require(calls==2,"glove measured and drawn");
                 ctx->VSSetShader(old.Get(),nullptr,0);ctx->IASetPrimitiveTopology(prior);
                 probe.NextFrame();
@@ -1195,10 +1236,37 @@ int main() {
                 bind(2,bones,sizeof(bones));
                 {
                     float glove[336][4]{};
+                    for(int joint:{37,83}) {
+                        auto* m=glove+3*(joint+1);
+                        m[0][0]=m[1][1]=m[2][2]=1;
+                        m[1][3]=-1.053f;m[2][3]=-.683f;
+                    }
                     memcpy(glove[333],bones[21],3*sizeof(bones[0]));
+                    memcpy(glove[183],bones[21],3*sizeof(bones[0]));
+                    glove[183][3]+=.00042f;glove[184][3]+=.00329f;glove[185][3]-=.05727f;
                     bind(2,glove,sizeof(glove));
                     auto aim=head;aim.o={.2f,-.15f,-.45f,1};
                     probe.SetMotion(aim,true,.76733f,true);
+                    for(bool right:{false,true})probe.TrackWrist([&]{
+                        ComPtr<ID3D11Buffer> cb;ctx->VSGetConstantBuffers(2,1,&cb);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),cb.Get(),data)) &&
+                            data.size()==1280,"wrist readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[2][3]-(right?.705f:-.305f))<.001f,"shared wrist anchor");
+                    },aim,.76733f,right);
+                    glove[114][3]=-.785f;glove[115][3]=-1.893f;glove[116][3]=-.183f;
+                    bind(2,glove,sizeof(glove));
+                    probe.TrackWrist([&]{
+                        ComPtr<ID3D11Buffer> cb;ctx->VSGetConstantBuffers(2,1,&cb);
+                        std::vector<unsigned char> data;
+                        require(SUCCEEDED(BF2VR::MarkerGeometryAudit::ReadBuffer(device.Get(),ctx.Get(),cb.Get(),data)) &&
+                            data.size()==1280,"officer wrist readback");
+                        float out[80][4];memcpy(out,data.data(),sizeof(out));
+                        require(std::abs(out[2][0]-.841f)<.001f &&
+                            std::abs(out[2][3]-.28f*out[2][0]-.84f*out[2][1]+.1f*out[2][2]-.2f)<.001f,
+                            "parked officer hand follows controller");
+                    },aim,.76733f,false,true);
                     probe.stowed=true;
                     probe.Run([&]{
                         ComPtr<ID3D11Buffer> current;ctx->VSGetConstantBuffers(2,1,&current);
@@ -1230,6 +1298,8 @@ int main() {
                     };
                     probe.EquippedHand([&]{checkGrip(-.72f);});
                     probe.SupportHand([&]{checkGrip(-.76f);});
+                    probe.EquippedHand([&]{checkGrip(-.76f);},true);
+                    probe.SupportHand([&]{checkGrip(-.76f);},true);
                     BF2VR::RightGloveTrim::values[1][5]=BF2VR::RightGloveTrim::defaults[1][5];
                     bind(2,bones,sizeof(bones));
                 }

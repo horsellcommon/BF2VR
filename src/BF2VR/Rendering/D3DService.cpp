@@ -266,10 +266,10 @@ bool ControllerOwnsWeapon(bool ready) {
         && !VrOptions::IsVisible() && AllowGameplayHudTransform();
     return input.Update(GetTickCount64(),desktop,controls,valid?&pose:nullptr);
 }
-Matrix4 leftMotion{},rightMotion{};
+Matrix4 leftMotion{},rightMotion{},stereoEyeChange{};
 ShoulderSlot shoulder;
 float rightFocal=0;
-uint64_t imperialGloveUntil=0;
+uint64_t gloveUntil=0;
 float leftFocal=0;
 void UpdateLeftGlove() {
     leftFocal=0;
@@ -288,7 +288,7 @@ void UpdateWeaponMotion(bool ready) {
         ventUntil=GetTickCount64()+1400;
     barrelValid=false;
     rightFocal=0;
-    const bool hadGlove=GetTickCount64()<imperialGloveUntil;
+    const bool hadGlove=GetTickCount64()<gloveUntil;
     weaponProbe.stowed=false;
     uintptr_t localPlayer=0;
 #ifdef BF2VR_DIAGNOSTICS
@@ -343,11 +343,11 @@ void UpdateWeaponMotion(bool ready) {
     const auto& rightLocation=ActionsService::handLocations[1];
     XrView raw{XR_TYPE_VIEW};raw.pose=rightLocation.pose;
     const auto controller=fromOpenXR(raw);
-    const bool eligible=WeaponProbe::tracking && hadGlove && boreProfile.load()==26481 &&
+    const bool eligible=WeaponProbe::tracking && hadGlove && boreProfile.load()!=0 &&
                         ValidRigid(controller) && AllowGameplayHudTransform();
     if(shoulder.Update(eligible && squeezeRight.isActive && !VrOptions::IsVisible(),
                        BF2Service::headCenterMatrix,controller.o,squeezeRight.currentState,GetTickCount64()))
-        Logging::Log(shoulder.equipped?"[HANDS] E-11 drawn":"[HANDS] E-11 stowed");
+        Logging::Log(shoulder.equipped?"[HANDS] Weapon drawn":"[HANDS] Weapon stowed");
     if(eligible){
         rightMotion=WeaponProbe::RightMotion(BF2Service::viewMatrix,controller,Runtime::worldUnitsPerMeter.load());
         rightFocal=1.f/std::tan(Runtime::cameraFov.load()*.00872664626f);
@@ -358,7 +358,7 @@ void UpdateWeaponMotion(bool ready) {
     UpdateLeftGlove();
     const auto& leftGrip=ActionsService::gripValue[0];
     weaponMotion.support.Update(leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
-        boreProfile.load()==26481 && barrelValid,leftGrip.currentState,barrelGrip,leftMotion,
+        boreProfile.load()!=0 && barrelValid,leftGrip.currentState,barrelGrip,leftMotion,
         Runtime::worldUnitsPerMeter.load());
     static VentTap tap;
     const auto& hands=ActionsService::handLocations;
@@ -678,7 +678,14 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
         if(trace.used>before) {
             const auto stage=trace.samples[before].stage;
             lighting=stage==PairCapture::Stage::Lighting;
-            if(lighting && PairCapture::weaponTrim.load()>0)++PairCapture::weaponSlot;
+            if(lighting && PairCapture::weaponTrim.load()>0) {
+                ++PairCapture::weaponSlot;
+                if(PairCapture::weaponSlot==1 && PairCapture::preview && WeaponProbe::tracking) {
+                    weaponProbe.BeginRightEye(stereoEyeChange);
+                    if(leftFocal>0)leftMotion=ComposeRigid(stereoEyeChange,leftMotion);
+                    if(rightFocal>0)rightMotion=ComposeRigid(stereoEyeChange,rightMotion);
+                }
+            }
             if(lighting || stage==PairCapture::Stage::ToneMap)
                 LightingCapture::pair.Boundary(context,!lighting,trace.frame,trace.age);
         }
@@ -764,31 +771,91 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
 #endif
         const unsigned section=Runtime::desktopAuditOnly?WeaponProbe::armSelection.load():0;
         const bool hide=tracked || (Runtime::desktopAuditOnly && (section || WeaponProbe::hideArms));
+        // Map-specific Rebel uniforms can use a different sleeve section.
+        // Inspect only standalone skinned buffers once and retain the local
+        // camera check in Run so third-person draws are left alone.
+        if(tracked && !start && count>=4000 && count<=42000 && !WeaponProbe::ArmStride(count) &&
+           !WeaponProbe::Weapon(count,start)) {
+            using Microsoft::WRL::ComPtr;
+            ComPtr<ID3D11Buffer> vb;
+            UINT stride=0,vo=0;
+            context->IAGetVertexBuffers(0,1,&vb,&stride,&vo);
+            if(vb && !vo && (stride==40 || stride==44 || stride==52 || stride==56 || stride==64)) {
+                D3D11_BUFFER_DESC desc{};vb->GetDesc(&desc);
+                if(desc.ByteWidth>=stride*300 && desc.ByteWidth<=stride*count &&
+                   WeaponProbe::MatchesLayout(context,stride,DXGI_FORMAT_R10G10B10A2_UNORM)) {
+                    struct Mesh { ComPtr<ID3D11Buffer> vb; bool sleeve; };
+                    static std::vector<Mesh> seen;
+                    static uint64_t sampled=~0ull;
+                    auto it=std::find_if(seen.begin(),seen.end(),[&](const Mesh& m){return m.vb.Get()==vb.Get();});
+                    if(it==seen.end() && sampled!=uiPlacementFrame) {
+                        ComPtr<ID3D11ShaderResourceView> palette;
+                        context->VSGetShaderResources(2,1,&palette);
+                        D3D11_SHADER_RESOURCE_VIEW_DESC pd{};
+                        if(palette)palette->GetDesc(&pd);
+                        if(pd.ViewDimension==D3D11_SRV_DIMENSION_BUFFER && pd.Format==DXGI_FORMAT_UNKNOWN &&
+                           pd.Buffer.NumElements>=336) {
+                            sampled=uiPlacementFrame;
+                            std::vector<unsigned char> data;
+                            const bool sleeve=SUCCEEDED(MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,vb.Get(),data)) &&
+                                WeaponProbe::SleeveBounds(data,stride);
+                            if(seen.size()>=96)seen.erase(seen.begin());
+                            seen.push_back({vb,sleeve});
+                            it=seen.end()-1;
+                            Logging::Log(std::format("[Uniform] count={} stride={} sleeve={}",count,stride,sleeve));
+                        }
+                    }
+                    if(it!=seen.end() && it->sleeve){weaponProbe.Run(original,true);return;}
+                }
+            }
+        }
         if((hide || nativeSquare) && WeaponProbe::MatchesLayout(context,
                 WeaponProbe::ArmStride(count,start),DXGI_FORMAT_R10G10B10A2_UNORM)) {
-            if(tracked && count==17346 && start==11736)imperialGloveUntil=GetTickCount64()+150;
-            if((section || (tracked && (leftFocal>0 || rightFocal>0))) && count==17346 && start==11736) {
-                // Imperial Assault only. Read the index topology once,
-                // never copy the mesh to disk or modify the game's buffers.
-                static Microsoft::WRL::ComPtr<ID3D11Buffer> cached,grouped;
-                static UINT cachedOffset=0,split=0;
+            // Sleeve-only sections must never enter the palm classifier.
+            if(tracked && (count==14736 || count==8622 || count==36504 || count==9741 || count==10716)){weaponProbe.Run(original,true);return;}
+            const bool droid=count==25854;
+            const bool rigidPlate=count==14502;
+            const bool officer=count==27246 || count==12072;
+            const bool wristPair=droid || rigidPlate || count==18168 || officer;
+            const bool separate=count==12312 || count==27246;
+            const bool imperial=count==17346 && start==11736;
+            if((section && imperial) || (tracked && (leftFocal>0 || rightFocal>0 || ActionsService::handValid[1]))) {
+                struct Entry {
+                    Microsoft::WRL::ComPtr<ID3D11Buffer> cached,grouped,vertices;
+                    UINT offset{},vo{},split{},total{};
+                };
+                static std::unordered_map<unsigned,std::array<Entry,2>> sections;
                 Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
                 DXGI_FORMAT format{};UINT offset=0;
                 context->IAGetIndexBuffer(&ib,&format,&offset);
                 if(ib && format==DXGI_FORMAT_R16_UINT && !(offset%2)) {
-                    if(ib.Get()!=cached.Get() || offset!=cachedOffset) {
-                        cached=ib;cachedOffset=offset;split=0;grouped.Reset();
+                    Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+                    UINT stride=0,vo=0;
+                    context->IAGetVertexBuffers(0,1,&vb,&stride,&vo);
+                    // Alternate buffers can share a draw count within the same stereo frame.
+                    auto& cache=sections[count];
+                    auto matches=[&](const Entry& e){return ib.Get()==e.cached.Get() && offset==e.offset &&
+                        vb.Get()==e.vertices.Get() && vo==e.vo;};
+                    if(!matches(cache[0]))std::swap(cache[0],cache[1]);
+                    auto& entry=cache[0];
+                    auto& grouped=entry.grouped;
+                    auto& split=entry.split;
+                    auto& total=entry.total;
+                    if(!matches(entry)) {
+                        entry.cached=ib;entry.offset=offset;entry.vertices=vb;entry.vo=vo;split=total=0;grouped.Reset();
                         std::vector<unsigned char> bytes;
                         unsigned components=0;
                         const auto hr=MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,ib.Get(),bytes);
                         if(SUCCEEDED(hr) && bytes.size()>=size_t(offset)+2ull*(start+count)) {
                             std::vector<unsigned short> indices(count);
                             memcpy(indices.data(),bytes.data()+offset+2*start,2*count);
-                            Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
-                            UINT stride=0,vo=0;
-                            context->IAGetVertexBuffers(0,1,&vb,&stride,&vo);
                             std::vector<Vec4> positions;
-                            if(stride==52 && SUCCEEDED(MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,vb.Get(),bytes))){
+                            if(stride>=8 && SUCCEEDED(MarkerGeometryAudit::ReadBuffer(D3DService::pDevice,context,vb.Get(),bytes))){
+                                if(droid) {
+                                    split=WeaponProbe::SplitDroid(indices,bytes,vo);
+                                } else if(rigidPlate || separate) {
+                                    split=WeaponProbe::SplitWristSection(indices,bytes,vo,stride);
+                                } else {
                                 positions.resize(size_t(*std::max_element(indices.begin(),indices.end()))+1);
                                 for(auto id:indices){
                                     const size_t pos=vo+size_t(id)*stride;
@@ -800,19 +867,24 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
                                     if(!(fabs(v.x)<4 && fabs(v.y)<4 && fabs(v.z)<4)){positions.clear();break;}
                                 }
                             }
+                            }
                             unsigned moved=0;
-                            split=WeaponProbe::GroupHands(indices,components,&positions,&moved);
+                            if(!droid && !rigidPlate && !separate)split=imperial?WeaponProbe::GroupHands(indices,components,&positions,&moved):
+                                WeaponProbe::SplitPalms(indices,positions);
+                            total=static_cast<UINT>(indices.size());
+                            if(imperial && split!=8673)split=0;
                             Logging::Log(std::format("[HANDS] position slots={} reassigned pieces={}",positions.size(),moved));
                             if(split){
-                                D3D11_BUFFER_DESC desc{};desc.ByteWidth=2*count;
+                                D3D11_BUFFER_DESC desc{};desc.ByteWidth=2*total;
                                 desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
                                 D3D11_SUBRESOURCE_DATA data{indices.data(),0,0};
                                 if(FAILED(D3DService::pDevice->CreateBuffer(&desc,&data,&grouped)))split=0;
                             }
                         }
-                        Logging::Log(std::format("[HANDS] read={} components={} first={} second={}",hr,components,split,count-split));
+                        Logging::Log(std::format("[HANDS] mesh={} stride={} read={} left={} right={}",count,stride,hr,split,split?total-split:0));
                     }
-                    if(!grouped || split!=8673){if(tracked)weaponProbe.Run(original,true);else original();return;}
+                    if(!grouped || !split){if(tracked)weaponProbe.Run(original,true);else original();return;}
+                    if(tracked)gloveUntil=GetTickCount64()+150;
                     auto drawRange=[&](UINT n,UINT at){
                         if(kind==2)context->DrawIndexedInstanced(n,1,at,0,0);
                         else context->DrawIndexed(n,at,0);
@@ -822,24 +894,26 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
                         // Measure the posed palm and draw with the same private palette.
                         const auto& squeeze=ActionsService::gripValue[0];
                         if(leftFocal<=0)weaponProbe.Run([&]{drawRange(split,0);},true);
-                        else if(weaponMotion.support.held)weaponProbe.SupportHand([&]{drawRange(split,0);});
+                        else if(weaponMotion.support.held)weaponProbe.SupportHand([&]{drawRange(split,0);},droid);
                         else OpenGlove::Run(D3DService::pDevice,context,[&]{
-                            weaponProbe.TrackPalm([&]{drawRange(split,0);},leftMotion,leftFocal);
-                        },squeeze.isActive?squeeze.currentState:0.f);
-                        auto rightDraw=[&]{drawRange(count-split,split);};
+                            if(wristPair)weaponProbe.TrackWrist([&]{drawRange(split,0);},leftMotion,leftFocal,false,officer,droid);
+                            else weaponProbe.TrackPalm([&]{drawRange(split,0);},leftMotion,leftFocal,split);
+                        },squeeze.isActive?squeeze.currentState:0.f,false,droid);
+                        auto rightDraw=[&]{drawRange(total-split,split);};
                         if(rightFocal<=0)weaponProbe.Run(rightDraw,true);
-                        else if(!weaponProbe.stowed)weaponProbe.EquippedHand(rightDraw);
+                        else if(!weaponProbe.stowed)weaponProbe.EquippedHand(rightDraw,droid);
                         else {
                             const auto& pressure=ActionsService::gripValue[1];
                             OpenGlove::Run(D3DService::pDevice,context,[&]{
-                                weaponProbe.TrackPalm(rightDraw,rightMotion,rightFocal);
-                            },pressure.isActive?pressure.currentState:0.f,true);
+                                if(wristPair)weaponProbe.TrackWrist(rightDraw,rightMotion,rightFocal,true,false,droid);
+                                else weaponProbe.TrackPalm(rightDraw,rightMotion,rightFocal,total-split);
+                            },pressure.isActive?pressure.currentState:0.f,true,droid);
                         }
                     } else {
                         const float phase=float(GetTickCount64()%4000)*.00157079633f;
                         const float reach=.5f-.5f*std::cos(phase);
                         weaponProbe.PreviewLeft([&]{drawRange(split,0);},-.11f*reach,.06f*reach);
-                        drawRange(count-split,split);
+                        drawRange(total-split,split);
                     }
                     context->IASetIndexBuffer(ib.Get(),format,offset);
                     return;
@@ -1615,6 +1689,12 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             bool valid=serial && serial==capture.serial && serial==PairCapture::trace.frame &&
                                 (!lastSerial || serial==lastSerial+1) && capture.count==2 && capture.boundaries==12 &&
                                 PairCapture::verifiedPose==OpenXRService::poseRevision;
+                            // Publish once using the left-eye grip and matching camera.
+                            if(PairCapture::preview) {
+                                const bool aim=valid && barrelValid && WeaponProbe::tracking &&
+                                    barrelRevision==OpenXRService::poseRevision && AllowGameplayHudTransform();
+                                BF2Service::PublishEffectGrip(aim?barrelWeapon:0,barrelGrip);
+                            }
                             static unsigned aaSamples=0;
                             static bool previousOff=false;
                             if(previousOff!=OpenXRService::aaOffPair || !completed) {
@@ -1673,6 +1753,19 @@ HRESULT D3DService::PresentDetour(IDXGISwapChain* swapChain, UINT interval, UINT
                             PairCapture::trace={};PairCapture::trigger=0;
                         } else OpenXRService::DiscardTrialFrame();
                         if(remaining && OpenXRService::PreparePair(trial)) {
+                            if(PairCapture::preview) {
+                                stereoEyeChange=WeaponProbe::OtherEye(fromOpenXR(trial.cameras[0]),
+                                    fromOpenXR(trial.cameras[1]),Runtime::worldUnitsPerMeter.load());
+                                UpdateWeaponMotion(ValidRigid(stereoEyeChange));
+                                static int lastHands=-1;
+                                const int hands=int(WeaponProbe::tracking) | (int(leftFocal>0)<<1) |
+                                    (int(rightFocal>0)<<2) | (int(weaponProbe.stowed)<<3);
+                                if(hands!=lastHands) {
+                                    lastHands=hands;
+                                    Logging::Log(std::format("[StereoHands] tracked={} left={} right={} stowed={}",
+                                        WeaponProbe::tracking,leftFocal>0,rightFocal>0,weaponProbe.stowed));
+                                }
+                            }
                             if(!completed)PairCapture::restart=5;
                         } else {
                             Logging::Log(std::format("[PairXR] completed={} shown={} elapsedMs={}; resuming alternate eyes",completed,shown,GetTickCount64()-startPreview));
