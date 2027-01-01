@@ -345,25 +345,68 @@ void UpdateWeaponMotion(bool ready) {
     const auto controller=fromOpenXR(raw);
     const bool eligible=WeaponProbe::tracking && hadGlove && boreProfile.load()!=0 &&
                         ValidRigid(controller) && AllowGameplayHudTransform();
-    if(shoulder.Update(eligible && squeezeRight.isActive && !VrOptions::IsVisible(),
+    static AbilityGrab grabs[2];
+    const auto& hands=ActionsService::handLocations;
+    const auto point=[](const XrVector3f& v){return Vec4{v.x,v.y,v.z,1};};
+    const bool gameplay=WeaponProbe::tracking && !VrOptions::IsVisible() &&
+        GetForegroundWindow()==D3DService::gameWindow && AllowGameplayHudTransform();
+    static ThrowMotion throws[2];
+    static int holding=-1;
+    int ability=0;
+    for(int i=0;i<2;++i) {
+        const auto& grip=ActionsService::gripValue[i];
+        const bool valid=gameplay && grip.isActive && ActionsService::handValid[i] &&
+            (hands[i].locationFlags&XR_SPACE_LOCATION_POSITION_TRACKED_BIT);
+        const bool reserved=i==0 && (weaponMotion.support.held ||
+            (barrelValid && point(hands[0].pose.position).y>controller.o.y+.20f &&
+             std::hypot(hands[0].pose.position.x-controller.o.x,hands[0].pose.position.z-controller.o.z)<.15f));
+        const int slot=grabs[i].Update(valid,BF2Service::headCenterMatrix,
+            point(hands[i].pose.position),grip.currentState,reserved);
+        if(throwProbe){
+            auto& history=throws[i];
+            if(!valid){
+                history.count=0;
+                if(holding==i)holding=-1;
+                continue;
+            }
+            const auto pos=point(hands[i].pose.position);
+            history.Record(OpenXRService::xrFrameState.predictedDisplayTime,pos);
+            if(holding==i && grip.currentState<.30f){
+                holding=-1;
+                Vec4 speed{};
+                if(history.Velocity(speed)) {
+                    Logging::Log(std::format("[Throw] hand={} samples={} velocity=({:.2f},{:.2f},{:.2f}) m/s",i,history.count,speed.x,speed.y,speed.z));
+                    ability=1;
+                } else Logging::Log("[Throw] Insufficient continuous tracking, cancelled");
+            }
+            if(holding>=0 || ability)continue;
+            if(slot==1){
+                holding=i;
+                Logging::Log(std::format("[Throw] left hip held by hand {}",i));
+                continue;
+            }
+        }
+        if(!ability)ability=slot;
+    }
+    if(ability)MenuInput::RequestAbility(ability);
+    const bool abilityWeapon=IsAssaultAbility(boreProfile.load());
+    if(shoulder.Update(eligible && !abilityWeapon && !grabs[1].consumed && squeezeRight.isActive && !VrOptions::IsVisible(),
                        BF2Service::headCenterMatrix,controller.o,squeezeRight.currentState,GetTickCount64()))
         Logging::Log(shoulder.equipped?"[HANDS] Weapon drawn":"[HANDS] Weapon stowed");
     if(eligible){
         rightMotion=WeaponProbe::RightMotion(BF2Service::viewMatrix,controller,Runtime::worldUnitsPerMeter.load());
         rightFocal=1.f/std::tan(Runtime::cameraFov.load()*.00872664626f);
-        weaponProbe.stowed=!shoulder.equipped;
+        weaponProbe.stowed=!abilityWeapon && !shoulder.equipped;
         if(weaponProbe.stowed)barrelValid=false;
     }
     MenuInput::weaponStowed=weaponProbe.stowed;
     UpdateLeftGlove();
     const auto& leftGrip=ActionsService::gripValue[0];
-    weaponMotion.support.Update(leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
+    weaponMotion.support.Update(!grabs[0].consumed && leftFocal>0 && !VrOptions::IsVisible() && leftGrip.isActive &&
         boreProfile.load()!=0 && barrelValid,leftGrip.currentState,barrelGrip,leftMotion,
         Runtime::worldUnitsPerMeter.load());
     static VentTap tap;
-    const auto& hands=ActionsService::handLocations;
-    const auto point=[](const XrVector3f& v){return Vec4{v.x,v.y,v.z,1};};
-    if(tap.Update(!weaponProbe.stowed && leftFocal>0 && !weaponMotion.support.held &&
+    if(tap.Update(!grabs[0].consumed && !weaponProbe.stowed && leftFocal>0 && !weaponMotion.support.held &&
                   !VrOptions::IsVisible() && leftGrip.isActive && GetTickCount64()>=ventUntil.load(),
                   leftGrip.currentState,point(hands[0].pose.position),point(hands[1].pose.position),
                   OpenXRService::xrFrameState.predictedDisplayTime))
@@ -761,6 +804,35 @@ template<class Draw> void DispatchUiDraw(ID3D11DeviceContext* context,unsigned k
     // Both indexed paths occur in first-person passes. The shader verifies the
     // local camera so third-person and other soldiers keep their normal meshes.
     const bool tracked=WeaponProbe::tracking;
+    if(abilityProbe && context==D3DService::pContext && (kind==1 || kind==2) &&
+       instances==1 && !base && !first && count>=12 && PairCapture::weaponSlot==0) {
+        static uint64_t last=0,frame=~0ull;
+        static unsigned step=0,rows=0;
+        const auto event=abilityStart.load();
+        if(event!=last){last=event;step=0;frame=~0ull;}
+        constexpr unsigned times[]={0,400,1200,3500,6500};
+        if(event && step<std::size(times) && frame!=uiPlacementFrame && GetTickCount64()-event>=times[step]){
+            ++step;frame=uiPlacementFrame;rows=0;
+        }
+        if(frame==uiPlacementFrame && rows<32) {
+            Microsoft::WRL::ComPtr<ID3D11Buffer> vb,ib;
+            UINT stride=0,offset=0,io=0;DXGI_FORMAT fmt{};
+            context->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
+            if(vb && stride>=20 && stride<=64) {
+                Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rt;
+                context->OMGetRenderTargets(1,&rt,nullptr);
+                D3D11_RENDER_TARGET_VIEW_DESC desc{};
+                if(rt)rt->GetDesc(&desc);
+                context->IAGetIndexBuffer(&ib,&fmt,&io);
+                if(ib && (desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM || desc.Format==DXGI_FORMAT_R11G11B10_FLOAT)){
+                    D3D11_BUFFER_DESC v{},b{};vb->GetDesc(&v);ib->GetDesc(&b);
+                    ++rows;
+                    Logging::Log(std::format("[AbilityMesh] sample={} profile={} draw={},{},{},{},{},{},{}",
+                        step,boreProfile.load(),count,start,stride,offset,v.ByteWidth,b.ByteWidth,int(desc.Format)));
+                }
+            }
+        }
+    }
     const bool nativeSquare=!tracked && !Runtime::desktopAuditOnly && squareBackbuffer &&
                             (WeaponProbe::requested || PairCapture::weaponTrim.load()>0) && Runtime::enabled;
     if(context==D3DService::pContext && (kind==1 || kind==2) && instances==1 && !base && !first) {

@@ -1,4 +1,4 @@
-# BF2VR 0.5.0
+# BF2VR 0.6.0
 
 An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade and Instant Action. *If you use this mod online then you risk a ban.*
 
@@ -10,17 +10,20 @@ An unofficial VR mod for Star Wars Battlefront II (2017), for **offline** Arcade
 
 - Microsoft Visual C++ 2015–2022 Redistributable for x64.
 
-1. Extract `BF2VR-0.5.0-win64.zip` into a fresh folder. Keep all the extracted files together.
+1. Extract `BF2VR-0.6.0-win64.zip` into a fresh folder. Keep all the extracted files together.
 
 2. Start your OpenXR runtime and enter an offline match.
 
 3. Face forward for calibration, run `Loader.exe` and press Enter when prompted.
 
-**To finish playing, close Battlefront normally.** Pressing End to disable VR can freeze the frame as the original window size returns. Restart Battlefront before loading the mod again.
+Pressing End to disable VR and return to flatscreen. Restart Battlefront before loading the mod again.
 
-## Quest controller mappings
+## Physicalised Inventory System - Controls
 
-Quest controls use the game’s default keyboard and mouse bindings. If you’ve remapped those controls, the actions below may differ.
+You've now got **disembodied floating hands**!
+To equip your weapon, just reach over your right shoulder and grip to equip it. Abilities likewise are located on your left hip, chest, and right hip.
+
+Quest controls use the game’s default keyboard and mouse bindings, and I'm hoping to phase most of these out as the inventory system develops. If you’ve remapped those controls, the actions below may differ.
 
 | Quest control | Action |
 | - | - |
@@ -28,15 +31,10 @@ Quest controls use the game’s default keyboard and mouse bindings. If you’ve
 | Right stick | Look |
 | Left trigger | Aim / zoom |
 | Right trigger | Fire in gameplay / click in Battlefront menus |
-| Both triggers together | Vent / reload |
 | Right A | Jump |
 | Right B | Crouch |
-| Left X | Left ability |
-| Left Y | Right ability |
-| Left X + Y | Middle ability |
 | Left stick click | Sprint |
 | Right stick click | Tap to switch shoulders / hold to switch first or third person |
-| Left grip | Open or close the pause menu |
 
 ## F7 options overlay
 
@@ -49,7 +47,8 @@ If the world looks too narrow, increase the horizontal scale, and if you see a b
 - Objective and player markers may briefly drift during gameplay.
 - VR pointer can sometimes go absolutely mental when pointing towards the top or bottom of the screen. A workaround for this atm is to switch back to mouse to interact with menus.
 - Title will sometimes crash when switching maps.
-- Some trigger latency is present at the moment which will be fixed in an upcoming version.
+- Floating hands look weird when activating certain class abilities, will fix in an upcoming release.
+- Some class abilities such as the scan dart do not track properly 6DOF as yet.
 
 ## Troubleshooting and removal
 
@@ -57,7 +56,7 @@ The loader injects a DLL into the running game and security software may flag th
 
 ## Source and validation
 
-The corresponding source and pinned dependencies are in `BF2VR-0.5.0-source.zip`.
+The corresponding source and pinned dependencies are in `BF2VR-0.6.0-source.zip`.
 
 ## Credits
 

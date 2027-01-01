@@ -35,6 +35,23 @@ int main() {
                 !trial.distinct(0x1000,0x1450,0x1228,0x1000,0x1228),"two valid output slots");
         }
         {
+            BF2VR::ThrowMotion motion;
+            Vec4 speed{};
+            for(int ms:{1,12,34,46,67,89,101,114,130}) {
+                const float t=ms*.001f;
+                motion.Record(ms*1000000LL,{.2f-2*t,1.3f+3*t,-4*t,1});
+                motion.Record(ms*1000000LL,{0,0,0,1});
+            }
+            require(motion.Velocity(speed) && std::abs(speed.x+2)<.001f &&
+                std::abs(speed.y-3)<.001f && std::abs(speed.z+4)<.001f,"throw slope at variable frame times");
+            motion.Record(141000000,{3,0,0,1});
+            require(!motion.Velocity(speed),"reject throw tracking jump");
+            for(int ms:{200,216,232,248})motion.Record(ms*1000000LL,{.1f,1,0,1});
+            require(motion.Velocity(speed) && std::abs(speed.x)<.001f,"stationary drop");
+            motion.Record(400000000,{.1f,1,0,1});
+            require(!motion.Velocity(speed),"reject stale throw");
+        }
+        {
             BF2VR::VentTap tap;
             auto sample=[&](int ms,float y,float x=0,float squeeze=1,bool enabled=true,float right=0){
                 return tap.Update(enabled,squeeze,{x,y,0,1},{0,right,0,1},int64_t(ms)*1000000);
@@ -301,6 +318,13 @@ int main() {
                 std::abs(trimmedRay.origin.z-stock.origin.z+.030f)<1e-5f,"weapon trim isolation");
             BF2VR::boreTrim=0;BF2VR::boreProfile=0;
 
+            require(BF2VR::LocalShotOrigin(30225,.16f,.001f) &&
+                !BF2VR::LocalShotOrigin(20829,.16f,.001f) &&
+                !BF2VR::LocalShotOrigin(30225,4.f,.001f),"dart socket gate");
+            require(BF2VR::GadgetFlash(20829,"FX/Gadgets/Hunter/FX_Hunter_Muzz") &&
+                BF2VR::GadgetFlash(30225,"FX/Gadgets/PingLauncher/FX_PingLauncher_Muzzle") &&
+                !BF2VR::GadgetFlash(20829,"FX/Gadgets/PingLauncher/FX_PingLauncher_Muzzle") &&
+                !BF2VR::GadgetFlash(26481,"FX/Gadgets/Hunter/FX_Hunter_Muzz"),"exact gadget flash gate");
             require(BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_ClusterShot_Muzz") &&
                 BF2VR::BlasterFlash("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Red_DL18Mod") &&
                 !BF2VR::BlasterFlash("FX/Weapons/Tracer/FX_Tracer_ClusterShot") &&
@@ -348,6 +372,9 @@ int main() {
             require(BF2VR::BlasterColor("FX/Weapons/Muzzleflashes/Blaster/FX_Blaster_Muzz_Blue",true)==1 &&
                 BF2VR::BlasterColor("FX/Weapons/BlasterBolts/FX_BlasterBolt_Pistol_Red",false)==0 &&
                 BF2VR::BlasterColor("FX/Weapons/OverHeat/FX_OverHeat_Weapon_Generic",true)<0,"blaster effect families");
+            require(BF2VR::RedirectRifle(tip,target,{0,0,50,0},redirected,30225) &&
+                BF2VR::RedirectRifle(tip,target,{30,0,100,0},redirected,20829) &&
+                !BF2VR::RedirectRifle(tip,target,{0,0,-50,0},redirected,30225),"ability projectile direction");
             require(!BF2VR::RedirectRifle(tip,target,{0,0,-700,0},redirected) &&
                 !BF2VR::RedirectRifle(tip,target,{0,0,50,0},redirected) &&
                 !BF2VR::RedirectRifle(tip,Matrix4{},{0,0,700,0},redirected),"reject unrelated shots");

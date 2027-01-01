@@ -803,7 +803,7 @@ int main() {
                             part.primary==part.count,"named global calibration");
                 }
             }
-            require(primaryCount==16 && !BF2VR::FirstSection(41073,0) &&
+            require(primaryCount==18 && !BF2VR::FirstSection(41073,0) &&
                     !BF2VR::FirstSection(42417,0),"all unlocks and no Imperial body draws");
             require(Probe::ArmStride(11736)==52 && Probe::ArmStride(17346,11736)==52 &&
                     !Probe::ArmStride(17346) && !Probe::ArmStride(11736,1),"Imperial arm sections");
@@ -877,6 +877,27 @@ int main() {
                 if(pressure>0)require(std::abs(pose[3]._11-1)>.01f,"squeeze curls fingers");
             }
             {
+                const Vec4 leftHip{-.24f,-.67f,.03f,1},rightHip{.24f,-.67f,.03f,1},chest{0,-.32f,-.13f,1};
+                for(int hand=0;hand<2;++hand) {
+                    BF2VR::AbilityGrab grab;
+                    require(!grab.Update(true,head,chest,1),"ignore held grip on activation");
+                    int expected=0;
+                    for(auto zone:{leftHip,rightHip,chest}) {
+                        grab.Update(true,head,zone,.1f);
+                        require(grab.Update(true,head,zone,.8f)==++expected && grab.consumed,"ability grab");
+                        require(!grab.Update(true,head,leftHip,.95f),"one action per squeeze");
+                    }
+                    grab.Update(false,head,chest,0);
+                    require(!grab.Update(true,head,chest,1),"no action on focus regain");
+                    grab.Update(true,head,chest,0);
+                    require(!grab.Update(true,head,chest,1,true),"reserved grip");
+                    grab.Update(true,head,chest,0);
+                    require(!grab.Update(true,head,{.24f,-.09f,.04f,1},1) &&
+                        !grab.Update(true,head,rightHip,1),"shoulder squeeze cannot trigger hip");
+                    Matrix4 turned{{0,0,-1,0},{0,1,0,0},{1,0,0,0},{1,1.6f,2,1}};
+                    require(grab.Zone(turned,{1,.92f,2.25f,1})==1 &&
+                        grab.Zone(turned,{.85f,1.3f,2,1})==3,"yaw relative inventory");
+                }
                 BF2VR::ShoulderSlot slot;slot.Begin(123);
                 Vec4 hand{.24f,-.09f,.04f,1};
                 require(!slot.equipped && !slot.Update(true,head,hand,1,10),"start empty, ignore held grip");

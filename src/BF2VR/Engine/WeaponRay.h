@@ -1,10 +1,48 @@
 #pragma once
 #include <CameraAnchor.h>
 #include <atomic>
+#include <array>
 #include <string_view>
 #include <algorithm>
 #include <cstdint>
 namespace BF2VR {
+// Opt-in offline comparison. No projectile writes.
+inline std::atomic_bool throwProbe{false},abilityProbe{false};
+inline std::atomic_uint64_t abilityStart{};
+inline std::atomic_int abilitySlot{};
+inline std::atomic_uint64_t throwStart{};
+struct ThrowMotion {
+    struct Sample {int64_t ns; Vec4 position;};
+    std::array<Sample,24> samples{};
+    unsigned count=0;
+    void Record(int64_t t,Vec4 p) {
+        if(t<=0 || !std::isfinite(p.x+p.y+p.z)){count=0;return;}
+        if(count) {
+            auto& last=samples[count-1];
+            if(t==last.ns)return;
+            const double dt=double(t-last.ns)*1e-9;
+            if(dt<0 || dt>.05 || std::hypot(p.x-last.position.x,p.y-last.position.y,p.z-last.position.z)>dt*18+.015)count=0;
+        }
+        unsigned skip=0;
+        while(skip<count && (count-skip>=samples.size() || t-samples[skip].ns>100000000))++skip;
+        if(skip){for(unsigned i=skip;i<count;++i)samples[i-skip]=samples[i];count-=skip;}
+        samples[count++]={t,p};
+    }
+    bool Velocity(Vec4& v) const {
+        v={};
+        if(count<3 || samples[count-1].ns-samples[0].ns<30000000)return false;
+        // Least-squares slope on actual OpenXR times, independent of frame rate.
+        double mean=0,xx=0,x=0,y=0,z=0;
+        for(unsigned i=0;i<count;++i)mean+=double(samples[i].ns-samples[0].ns)*1e-9/count;
+        for(unsigned i=0;i<count;++i){
+            double t=double(samples[i].ns-samples[0].ns)*1e-9-mean;
+            xx+=t*t;x+=t*samples[i].position.x;y+=t*samples[i].position.y;z+=t*samples[i].position.z;
+        }
+        if(xx<=0)return false;
+        v={float(x/xx),float(y/xx),float(z/xx),0};
+        return true;
+    }
+};
 // OpenXR tracking space, metres. Detect a non-contact downward tap above
 // the right grip, independent of camera movement, wrist roll and world scale.
 struct VentTap {
@@ -118,17 +156,26 @@ inline bool FlashSocketMatch(const Matrix4& local){
     const bool verticalMount=p.x*p.x<.01f*.01f && p.y>=-.06f && p.y<=-.035f;
     return (p.x*p.x+p.y*p.y<.035f*.035f || verticalMount) && p.z>=-.23f && p.z<=.23f;
 }
+inline constexpr bool GadgetFlash(unsigned profile,std::string_view path){
+    return (profile==20829 && path=="FX/Gadgets/Hunter/FX_Hunter_Muzz") ||
+           (profile==30225 && path=="FX/Gadgets/PingLauncher/FX_PingLauncher_Muzzle");
+}
+inline bool LocalShotOrigin(unsigned profile,float tipSquared,float startSquared){
+    constexpr float limit=.065f*.065f;
+    return tipSquared<limit || (profile==30225 && startSquared<limit && tipSquared<1.f);
+}
 // A shot inherits its native spread once. Translation never applies to velocity.
-inline bool RedirectRifle(const Matrix4& socket,const Matrix4& muzzle,Vec4 velocity,Vec4& out){
+inline constexpr bool IsAssaultAbility(unsigned profile){return profile==20829 || profile==30225;}
+inline bool RedirectRifle(const Matrix4& socket,const Matrix4& muzzle,Vec4 velocity,Vec4& out,unsigned profile=0){
     if(!ValidRigid(socket)||!ValidRigid(muzzle))return false;
     const auto speed=[](Vec4 v){return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);};
     const float v=speed(velocity);
     // Candidate range for fast infantry bolts. Retain native speed and spread.
-    if(!(v>=250 && v<=2500))return false;
+    if(!(v>=(profile==30225?1.f:profile==20829?25.f:250.f) && v<=2500))return false;
     auto local=InverseRigid(socket);
     local.o={};
     auto relative=EffectPoint(local,velocity);
-    if(relative.z<.98f*v)return false;
+    if(relative.z<(profile==20829?.90f:.98f)*v)return false;
     auto rotation=muzzle;
     rotation.o={};
     auto next=EffectPoint(rotation,relative);

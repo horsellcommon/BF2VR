@@ -546,6 +546,37 @@ void AimRifle(safetyhook::Context& ctx){
 #ifdef BF2VR_DIAGNOSTICS
     ++initCalls;
 #endif
+    if(abilityProbe && (boreProfile==30225 || (abilitySlot==2 && GetTickCount64()-abilityStart.load()<4500)) &&
+       ctx.rdi && ctx.rbx && ctx.r15==ctx.rdi+0x1a0){
+        Matrix4 model{},socket{};
+        uintptr_t shooter{},soldier{},weapon{},player{};
+        memcpy(&shooter,reinterpret_cast<void*>(ctx.rbx),sizeof(shooter));
+        if(LocalWeaponPoses(model,socket,soldier,weapon,&player) && ValidRigid(socket)){
+            Vec4 a{},b{},v{};
+            memcpy(&a,reinterpret_cast<void*>(ctx.rdi+0x1e0),sizeof(a));
+            memcpy(&b,reinterpret_cast<void*>(ctx.rdi+0x210),sizeof(b));
+            memcpy(&v,reinterpret_cast<void*>(ctx.rdi+0x1a0),sizeof(v));
+            auto rel=InverseRigid(socket);rel.o={};
+            auto u=EffectPoint(rel,v);
+            if(PositionError(a,socket.o)<4.f || PositionError(b,socket.o)<4.f || shooter==player || shooter==soldier)
+            Logging::Log(std::format("[Dart] profile={} owned={} start={:.3f} tip={:.3f} localV={:.2f},{:.2f},{:.2f}",
+                boreProfile.load(),shooter==player || shooter==soldier,std::sqrt(PositionError(a,socket.o)),std::sqrt(PositionError(b,socket.o)),u.x,u.y,u.z));
+        }
+    }
+    if(throwProbe && ctx.rdi && ctx.rbx && ctx.r15==ctx.rdi+0x1a0) {
+        const auto start=throwStart.load();
+        const auto elapsed=GetTickCount64()-start;
+        if(start && elapsed<1800) {
+            Matrix4 model{},socket{};
+            uintptr_t shooter{},soldier{},weapon{},player{};
+            memcpy(&shooter,reinterpret_cast<void*>(ctx.rbx),sizeof(shooter));
+            if(LocalWeaponPoses(model,socket,soldier,weapon,&player) && (shooter==player || shooter==soldier)){
+                Vec4 v{};
+                memcpy(&v,reinterpret_cast<void*>(ctx.rdi+0x1a0),sizeof(v));
+                Logging::Log(std::format("[Throw] Local projectile +{}ms velocity=({:.2f},{:.2f},{:.2f})",elapsed,v.x,v.y,v.z));
+            }
+        }
+    }
     EffectGrip grip{};
     {
         std::unique_lock lock(gripLock,std::try_to_lock);
@@ -564,7 +595,7 @@ void AimRifle(safetyhook::Context& ctx){
     Matrix4 model{},socket{};
     uintptr_t soldier{},weapon{},player{},shooter{};
     if(!LocalWeaponPoses(model,socket,soldier,weapon,&player)||weapon!=grip.weapon||
-       !(PositionError(tip,socket.o)<.065f*.065f))return;
+       !LocalShotOrigin(boreProfile.load(),PositionError(tip,socket.o),PositionError(start,socket.o)))return;
 #ifdef BF2VR_DIAGNOSTICS
     ++nearbyShots;
 #endif
@@ -586,8 +617,9 @@ void AimRifle(safetyhook::Context& ctx){
     const float speed=std::sqrt(velocity.x*velocity.x+velocity.y*velocity.y+velocity.z*velocity.z);
     if(speed>=0 && speed<100000)observedSpeed=unsigned(speed+.5f);
 #endif
+    const auto shotProfile=boreProfile.load();
     if(!PlaceWeapon(grip.world,model,socket,placement)||
-       !RedirectRifle(socket,placement.muzzle,velocity,next))return;
+       !RedirectRifle(socket,placement.muzzle,velocity,next,shotProfile))return;
 #ifdef BF2VR_DIAGNOSTICS
     if(GetAsyncKeyState(VK_F6)&0x8000){++baselineShots;return;}
 #endif
@@ -598,6 +630,14 @@ void AimRifle(safetyhook::Context& ctx){
     memcpy(field(0x1e0),&start,sizeof(start));
     memcpy(field(0x210),&tip,sizeof(tip));
     memcpy(field(0x1a0),&next,sizeof(next));
+    if(abilityProbe && IsAssaultAbility(shotProfile)){
+        static thread_local ULONGLONG lastShotLog{};
+        const auto now=GetTickCount64();
+        if(now-lastShotLog>300){
+            lastShotLog=now;
+            Logging::Log(std::format("[AbilityAim] redirected profile={}",shotProfile));
+        }
+    }
     {
         std::lock_guard guard(gripLock);
         lastShot={weapon,GetTickCount64()};
@@ -868,13 +908,16 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
     };
     VisualEvent event{};
     uintptr_t name{};
+    const auto profile=boreProfile.load();
+    const bool inspectAbility=abilityProbe && IsAssaultAbility(profile);
     if(!desktop
 #ifdef BF2VR_DIAGNOSTICS
         && !auditOtherEffects.load()
 #endif
     ){
         uintptr_t caller{};
-        if(!copy(ctx.rsp,caller)||(caller!=GameAddress(0x14187f556)&&caller!=GameAddress(0x1419c4339)))return;
+        if(!copy(ctx.rsp,caller)||(caller!=GameAddress(0x14187f556)&&caller!=GameAddress(0x1419c4339) &&
+           !(IsAssaultAbility(profile) && caller==GameAddress(0x1406cd3c9))))return;
     }
     if(!ctx.rdx || !ctx.r9 || !copy(ctx.rdx+0x18,name) || !copy(name,event.asset) ||
        _strnicmp(event.asset,"FX/",3)!=0 || !copy(ctx.r9,event.pose))return;
@@ -889,9 +932,12 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
 #endif
     // Compare the live local weapon socket at spawn time,
     // not the later sample taken when the logger drains its batch.
-    const bool flash=event.caller==0x187f556 && BlasterFlash(event.asset);
+    const bool gadget=event.caller==0x6cd3c9 && GadgetFlash(profile,event.asset);
+    const bool flash=gadget || (event.caller==0x187f556 && BlasterFlash(event.asset));
+    if(inspectAbility && !gadget && event.caller!=0x187f556 && event.caller!=0x19c4339)return;
     const bool bolt=event.caller==0x19c4339 && (BlasterColor(event.asset,false)>=0 ||
         (boreProfile==25308 && !strcmp(event.asset,"FX/Weapons/Trails/FX_Weapon_Trails_NT242")));
+    if(inspectAbility && event.caller!=0x187f556 && event.caller!=0x19c4339)return;
     if((flash||bolt) && ValidRigid(event.pose) && (!desktop || (GetAsyncKeyState(VK_LBUTTON)&0x8000))){
         Matrix4 model{},socket{};
         uintptr_t owner{},equipped{};
@@ -901,7 +947,7 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
             const auto local=ComposeRigid(InverseRigid(socket),event.pose);
             const auto& o=local.o;
             const float limit=flash?.015f:.065f;
-            event.eligible=flash?FlashSocketMatch(local):
+            event.eligible=gadget?(FlashSocketMatch(local) && PositionError(socket.o,event.pose.o)<.015f*.015f):flash?FlashSocketMatch(local):
                 local.z.y<-.97f && o.x*o.x+o.y*o.y+o.z*o.z<limit*limit;
 #ifdef BF2VR_DIAGNOSTICS
             if(flash && PositionError(socket.o,event.pose.o)<.25f){
@@ -958,7 +1004,21 @@ void ObserveVisualSpawn(safetyhook::Context& ctx) {
                             clusterFlash=strstr(event.asset,"ClusterShot_Muzz")!=nullptr;
                             trailColor=(std::max)(0,BlasterColor(event.asset,true));
                         }
-                        if(flashSelection.enabled())pendingFlash={ctx.rcx,ctx.rdx,event.time};
+                        // FreeFlash only handles the rifle caller's stack descriptor.
+                        if(gadget && inspectAbility){
+                            static std::atomic_uint samples[2]{};
+                            if(samples[profile==30225].fetch_add(1)<6){
+                                void* frames[28]{};
+                                auto n=CaptureStackBackTrace(0,28,frames,nullptr);
+                                std::string calls;
+                                for(unsigned i=0;i<n;++i){
+                                    const auto offset=reinterpret_cast<uintptr_t>(frames[i])-base;
+                                    if(offset<0x2c00000)calls+=std::format(" {:x}",offset);
+                                }
+                                Logging::Log(std::format("[GadgetFlash] moved profile={} callers={}",profile,calls));
+                            }
+                        }
+                        if(!gadget && flashSelection.enabled())pendingFlash={ctx.rcx,ctx.rdx,event.time};
                     }
                     target=spawn.o;
                     ctx.r9=reinterpret_cast<uintptr_t>(&spawn);
@@ -1439,6 +1499,30 @@ void InspectViewInput(safetyhook::Context& ctx) {
             }
             auto anchor=cameraAnchor;
             auto native=pairScratch.views[0].read<Matrix4>(0);
+            if(abilityProbe && PairCapture::preview && ValidRigid(native)) {
+                static Matrix4 prior{},origin{};
+                static uint64_t last=0;
+                static unsigned sample=0;
+                const auto event=abilityStart.load();
+                const auto age=GetTickCount64()-event;
+                if(event!=last){last=event;origin=prior;sample=0;}
+                constexpr unsigned times[]={0,150,400,800,1500,2500,4000,6000,9000};
+                if(event && age<10000 && sample<std::size(times) && age>=times[sample] && ValidRigid(origin)){
+                    ++sample;
+                    auto diff=ComposeRigid(InverseRigid(origin),native);
+                    Matrix4 model{},socket{};
+                    uintptr_t soldier{},weapon{};
+                    if(LocalWeaponPoses(model,socket,soldier,weapon) && ValidRigid(model) && ValidRigid(socket)){
+                        const auto rel=InverseRigid(native);
+                        auto m=ComposeRigid(rel,model),s=ComposeRigid(rel,socket);
+                        Logging::Log(std::format("[AbilityPose] +{}ms profile={} model={:.3f},{:.3f},{:.3f} tip={:.3f},{:.3f},{:.3f}",
+                            age,boreProfile.load(),m.o.x,m.o.y,m.o.z,s.o.x,s.o.y,s.o.z));
+                    }
+                    Logging::Log(std::format("[AbilityCam] slot={} +{}ms relative=({:.3f},{:.3f},{:.3f}) facing={:.3f}",
+                        abilitySlot.load(),age,diff.o.x,diff.o.y,diff.o.z,diff.z.z));
+                }
+                prior=native;
+            }
             firstEye=0; // Keep each renderer history attached to one physical eye.
             const float units=Runtime::worldUnitsPerMeter.load();
             if(!anchor.Apply(native,fromOpenXR(eyes[firstEye]),BF2Service::headCenterMatrix,trialPoses[0],units) ||

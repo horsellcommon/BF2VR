@@ -113,7 +113,7 @@ DWORD WINAPI MainThread(void*) {
 #ifdef BF2VR_DIAGNOSTICS
     CrashTrace::Start();
 #endif
-    Logging::Log("[CORE] BF2VR 0.5.0");
+    Logging::Log("[CORE] BF2VR 0.6.0");
     Runtime::nativeSubmissionFov=true;
     Runtime::visualEnabled=false;
     wchar_t modulePath[32768]{};
@@ -130,6 +130,8 @@ DWORD WINAPI MainThread(void*) {
     }
     const bool manualPair=ViewTrace::pairTrial && LightingCapture::enabled;
     if(manualPair)ViewTrace::pairTrial=false;
+    abilityProbe=GetFileAttributesW((folder/L"AbilityProbe.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
+    throwProbe=GetFileAttributesW((folder/L"ThrowProbe.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     PairCapture::automatic=GetFileAttributesW((folder/L"NativeStereo.flag").c_str())!=INVALID_FILE_ATTRIBUTES;
     if(PairCapture::automatic)LightingCapture::enabled=true;
     ViewTrace::enabled=GetFileAttributesW((folder/L"ViewTrace.flag").c_str())!=INVALID_FILE_ATTRIBUTES;

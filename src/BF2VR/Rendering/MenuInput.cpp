@@ -77,7 +77,8 @@ QuestAbilities abilities;
 QuestSprint sprintPress;
 QuestPress crouchPress,jumpPress;
 QuestTriggers triggers;
-ULONGLONG tapDeadline=0;
+ULONGLONG tapDeadline=0,abilityDeadline=0;
+int abilityGrab=0;
 QuestKey reloadKey('R',"Vent/reload");
 void SetQuestAim(bool aim);
 bool firing=false;
@@ -98,8 +99,19 @@ void UpdateQuestGameplay(bool active) {
     pulse(crouchKey,crouchPress,ActionsService::crouchValue);
     const auto& x=ActionsService::leftAbilityValue;
     const auto& y=ActionsService::rightAbilityValue;
-    const int action=abilities.Update(active && (x.isActive || y.isActive),
+    const int buttonAction=abilities.Update(active && (x.isActive || y.isActive),
         x.isActive && x.currentState,y.isActive && y.currentState,GetTickCount64());
+    const int action=buttonAction?buttonAction:(GetTickCount64()<=abilityDeadline?abilityGrab:0);
+    abilityGrab=0;
+    if(abilityProbe && active && action){
+        abilitySlot=action;
+        abilityStart=GetTickCount64();
+        Logging::Log(std::format("[Ability] slot={} stowed={}",action,MenuInput::weaponStowed.load()));
+    }
+    if(throwProbe && active && action==1) {
+        throwStart=GetTickCount64();
+        Logging::Log("[Throw] Left ability requested");
+    }
     leftAbility.Update(active,action==1);rightAbility.Update(active,action==2);
     middleAbility.Update(active,action==3);
     const auto& left=ActionsService::triggerValue[0];
@@ -256,6 +268,12 @@ void MenuInput::Configure(bool value,float factor) {
     if(enabled.exchange(value)!=value)Logging::Log(value?"[MENU_INPUT] Scaled menus requested; waiting for verified pointer activity":"[MENU_INPUT] Native menu size/input restored");
 }
 #ifndef BF2VR_MENU_INPUT_TEST
+void MenuInput::RequestAbility(int slot) {
+    // Like venting, consume at most once on the next Present gameplay tick.
+    abilityGrab=slot;
+    abilityDeadline=GetTickCount64()+120;
+    Logging::Log(std::format("[Inventory] Grabbed ability slot {}",slot));
+}
 void MenuInput::RequestVent() {
     // Consumed by the next gameplay input tick on the same Present thread.
     tapDeadline=GetTickCount64()+120;

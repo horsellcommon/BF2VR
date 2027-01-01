@@ -227,7 +227,7 @@ struct GripProfiles {
     static constexpr unsigned ids[]={26481,35433,13437,30393,18468,23106,14919,51315,
         34788,29769,22536,26508,46089,41955,28506,41799,42204,37932,15999,57507,
         16401,46443,15285,16620,
-        3636,10992,11970,15348,15522,16308,21666,25308,25551,25833,28020,28839,41025};
+        3636,10992,11970,15348,15522,16308,21666,25308,25551,25833,28020,28839,41025,20829,30225};
     static constexpr int count=std::size(ids);
     static inline std::atomic_int active{-1};
     static inline std::atomic<uint64_t> values[count]{};
@@ -278,6 +278,8 @@ struct GripProfiles {
         case 28020:return L"TL-50";
         case 28839:return L"CR-2";
         case 37932:return L"FWMB-10K";
+        case 20829:return L"Vanguard";
+        case 30225:return L"Scan Dart";
         case 41025:return L"A280-CFE";
         default:return nullptr;
         }
@@ -346,6 +348,34 @@ struct RightGloveTrim {
         auto& v=values[equipped];
         return GripProfiles::Transform({.001f*v[3],.001f*v[4],-.001f*v[5],1},
             {0,0,0,v[0].load(),v[1].load(),v[2].load()});
+    }
+};
+// Body-relative OpenXR metres, independent of game camera pitch and world scale.
+// Match QuestAbilities: 1 = left, 2 = right, 3 = middle.
+struct AbilityGrab {
+    bool armed=false,consumed=false;
+    static int Zone(const Matrix4& head,Vec4 hand) {
+        if(!ValidRigid(head))return 0;
+        const float len=std::hypot(head.z.x,head.z.z);
+        if(len<.15f)return 0;
+        const float dx=hand.x-head.o.x,dz=hand.z-head.o.z;
+        const float x=(dx*head.z.z-dz*head.z.x)/len;
+        const float forward=-(dx*head.z.x+dz*head.z.z)/len;
+        const float down=head.o.y-hand.y;
+        if(down>=.48f && down<=.94f && std::abs(x)>=.10f && std::abs(x)<=.46f &&
+           forward>=-.22f && forward<=.24f)return x<0?1:2;
+        if(down>=.17f && down<.48f && std::abs(x)<=.17f &&
+           forward>=-.06f && forward<=.27f)return 3;
+        return 0;
+    }
+    int Update(bool active,const Matrix4& head,Vec4 hand,float pressure,bool reserved=false) {
+        if(!active || !std::isfinite(pressure)){armed=consumed=false;return 0;}
+        if(pressure<.3f){armed=true;consumed=false;return 0;}
+        if(!armed || pressure<.65f)return 0;
+        armed=false;
+        const int slot=reserved?0:Zone(head,hand);
+        consumed=slot!=0;
+        return slot;
     }
 };
 struct ShoulderSlot {
@@ -1062,7 +1092,6 @@ void CS(uint i:SV_GroupIndex) {
     }
     template<class Draw> bool TryExtra(Draw&& draw,bool desktop=false) {
         if((!desktop && !controllerOrientation) || !constant || extraDraws>=16 || inspected>=48)return false;
-        ++inspected;
         Ptr<ID3D11Buffer> vb;UINT stride=0,offset=0;
         ctx->IAGetVertexBuffers(0,1,&vb,&stride,&offset);
         if(!vb || !CandidateLayout(stride,DXGI_FORMAT_R10G10B10A2_UNORM))return false;
@@ -1070,6 +1099,7 @@ void CS(uint i:SV_GroupIndex) {
         if(!target)return false;
         D3D11_RENDER_TARGET_VIEW_DESC rt{};target->GetDesc(&rt);
         if(!CandidateLayout(stride,rt.Format))return false;
+        ++inspected;
         return Submit(draw,false,true,0,true,desktop);
     }
     static Matrix4 RightMotion(const Matrix4& eye,const Matrix4& grip,float scale) {

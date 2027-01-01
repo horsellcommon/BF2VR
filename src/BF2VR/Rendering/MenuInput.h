@@ -12,6 +12,7 @@ struct MenuInput {
     static float Scale();
     static void UpdateQuestPointer();
     static void RequestVent();
+    static void RequestAbility(int slot);
     static bool PhysicalCursor(float* values);
     static void SetVisualActive(bool value);
 #ifdef BF2VR_DIAGNOSTICS
